@@ -150,6 +150,8 @@ sensitivities/dunne_nuc/
   phase3_scenarios.py         — Phase 3: dt ladder, full Jacobian 40/80 bins, regression-FD check (9-point stencil)
   phase4_linearity.py         — Phase 4: ±1/±2 published-direction runs vs linear AD prediction
   prescribed_j.py             — d ln N / d ln J for a prescribed J over J_ref×10^(±1) × SO2 (J_ref from the Phase 2 map), AD + FD check
+  inverse_j.py                — Inverse model: fit hourly J and H2SO4 production P (SO2 -> H2SO4 rate, OH bypassed) to SABRE NMASS + dN/dlogDp; LM on the jacfwd Jacobian, twin experiments (--twin, --suite, --checks, --smoke)
+  plot_inverse_j.py           — Figures for the inverse-model twin suite (recovery, identifiability, OH bias, J above the ceiling)
   results/                    — Outputs (NPZ, figures); results/rho1350/ = runs before the 2026-11-04 density change; results/orgfrac0.1/ = runs before the 2026-11-05 org_frac = 0 change
 
 tomas_fortran/
@@ -183,6 +185,7 @@ docs/
   nucleation_sensitivity.md   — Forward-mode AD sensitivity to nucleation fit coefficients (method, blind spots, results)
   gas_substep.md              — Adaptive H2SO4 sub-steps (criterion, coagulation intervals, validation) and reverse-mode AD (bounded loops)
   prescribed_j.md             — Response of N to a prescribed nucleation rate; H2SO4 ceiling on J; PPM tangent instability
+  inverse_j.md                — Inverse model for J and P: parameterisation, cost, twin-experiment results, limitations
   so2_chemistry.md            — SO2+OH chemistry (Sun et al. 2022), validation, usage
   dilution.md                 — Dilution/entrainment algorithm, parameters, usage
   water_uptake.md             — Water uptake schemes (bisulfate fit, Tabazadeh), water_every_process, assumptions

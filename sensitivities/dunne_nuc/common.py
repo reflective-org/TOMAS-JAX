@@ -223,6 +223,23 @@ def make_runner(xk, nsteps, cond=STRAT, fion=FION, oh_conc=OH_CONC,
     return run
 
 
+def insert_clusters(Nk, Mk, Gc, J, dt_nuc, boxvol, mnuc, org_frac):
+    """Insert clusters into bin 0 at rate J [cm-3 s-1] for dt_nuc [s].
+
+    nucleation_step with fn = J (same clamp: SO4 mass vs gas H2SO4). Returns
+    Nk, Mk, Gc, clamp (True when the gas H2SO4 limited the insertion).
+    """
+    dN = J * boxvol * dt_nuc
+    dM_so4 = (1.0 - org_frac) * dN * mnuc
+    clamp = dM_so4 > Gc[SRTSO4]
+    dN = jnp.where(clamp, Gc[SRTSO4] * (96.0 / 98.0) / mnuc, dN)
+    dM_so4 = jnp.where(clamp, Gc[SRTSO4] * (96.0 / 98.0), dM_so4)
+    gas = jnp.where(clamp, Gc[SRTSO4], dM_so4)
+    Nk = Nk.at[0].add(dN)
+    Mk = Mk.at[0, SRTSO4].add(dM_so4).at[0, SRTORGLAST].add(org_frac * dN * mnuc)
+    return Nk, Mk, Gc.at[SRTSO4].add(-gas), clamp
+
+
 def make_prescribed_j_runner(xk, nsteps, cond=STRAT, fion=FION, oh_conc=OH_CONC,
                              boxvol=BOXVOL, dt=DT, max_nuc_substeps=20,
                              max_nucleation_frac=0.5, sparse_density=SPARSE_DENSITY,
@@ -249,16 +266,7 @@ def make_prescribed_j_runner(xk, nsteps, cond=STRAT, fion=FION, oh_conc=OH_CONC,
     org_frac = params.org_frac
 
     def insert(Nk, Mk, Gc, J, dt_nuc):
-        # nucleation_step with fn = J (same clamp: SO4 mass vs gas H2SO4)
-        dN = J * boxvol * dt_nuc
-        dM_so4 = (1.0 - org_frac) * dN * mnuc
-        clamp = dM_so4 > Gc[SRTSO4]
-        dN = jnp.where(clamp, Gc[SRTSO4] * (96.0 / 98.0) / mnuc, dN)
-        dM_so4 = jnp.where(clamp, Gc[SRTSO4] * (96.0 / 98.0), dM_so4)
-        gas = jnp.where(clamp, Gc[SRTSO4], dM_so4)
-        Nk = Nk.at[0].add(dN)
-        Mk = Mk.at[0, SRTSO4].add(dM_so4).at[0, SRTORGLAST].add(org_frac * dN * mnuc)
-        return Nk, Mk, Gc.at[SRTSO4].add(-gas), clamp
+        return insert_clusters(Nk, Mk, Gc, J, dt_nuc, boxvol, mnuc, org_frac)
 
     def run(J, Nk, Mk, Gc):
         def body(carry, _):

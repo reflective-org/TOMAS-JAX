@@ -53,6 +53,8 @@ Each dt group is one `jit(vmap(...))` over (SO₂ levels in the group) × J leve
 
 ## The H₂SO₄ ceiling on J
 
+(For an inverse model that fits J together with the H₂SO₄ production rate P, so that J is not capped by the OH chemistry's P, see `docs/inverse_j.md`.)
+
 Prescribed J does not depend on H₂SO₄, but H₂SO₄ caps it. Each cluster takes 28 H₂SO₄ molecules from the gas (the cluster mass is 28 H₂SO₄ masses, all sulfate; the gas is debited the sulfate mass as H₂SO₄ mass). Gas H₂SO₄ starts at zero and comes only from SO₂ + OH, at P = k₁[OH][SO₂]. Within a sub-step, nucleation cannot use more than the gas present (the clamp), and the step order (chemistry → nucleation → coagulation → condensation) gives nucleation first claim on each step's production. The sustained ceiling is therefore
 
 J_max ≈ P / 28,

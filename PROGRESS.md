@@ -4,6 +4,14 @@ This file tracks all significant changes to the TOMAS-JAX codebase. Entries are 
 
 ---
 
+## 2026-11-17 (Tue) 14:30 PST — Inverse model for J and H₂SO₄ production (`inverse_j.py`)
+
+- **Added:** `sensitivities/dunne_nuc/inverse_j.py` (fits hourly J and P, the SO₂ → H₂SO₄ rate with OH bypassed, to SABRE NMASS + dN/dlogDp; log-space cost, ln P prior from k₁·OH·SO₂, LM on the `jacfwd` Jacobian, posterior covariance, twin experiments; CLI `--smoke/--twin/--suite/--checks`), `tests/test_inverse_j.py`, `docs/inverse_j.md` (method, twin-suite results, limitations). `common.insert_clusters` lifted out of `make_prescribed_j_runner` and shared. CLAUDE.md file layout and `docs/prescribed_j.md` updated. Built on `dlm` (branch reset onto it).
+- **Known issues:** `--obs` (real SABRE files) not implemented; 40 bins only; the AD-vs-FD gradient check does not agree (forward-model jitter, see `docs/inverse_j.md`).
+- **Next:** calibrate the posterior σ, a smoother gradient check, read real SABRE files.
+
+---
+
 ## 2026-11-16 (Mon) 10:57 PST — Merge `adaptive-substep` into `dlm`
 
 - **Library and tests:** the `adaptive-substep` versions replace `dlm`'s for every conflicted file in `tomas_jax/` and `tests/`; they are the reviewed port of `dlm`'s adaptive gas sub-step / reverse-mode work (MNFIX `bounded=` → `trim=`, `dunne_form='single_exp'` rejects Table S1 coefficients, `make_step` rejects ignored options, `CoagSubstepCapWarning`/`GasSubstepCapWarning`, zhao2024 sub-step sizing).
