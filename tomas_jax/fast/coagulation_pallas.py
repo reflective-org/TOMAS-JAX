@@ -439,7 +439,7 @@ def _padded_grid_arrays(xk, nbins, bp):
 
 def coagulation_step_pallas(
     Nk, Mk, xk, temp, pres, boxvol, dt, c_max=0.1, n_sub_cap=64,
-    num_warps=2, n_persistent=2640, interpret=False,
+    num_warps=2, n_persistent=2640, interpret=False, kernel_scale=1.0,
 ):
     """Drop-in replacement for fast/coagulation.coagulation_step.
 
@@ -460,7 +460,7 @@ def coagulation_step_pallas(
 
     # Frozen kernel + shared adaptive substep count: identical to the
     # reference path (same functions, same XLA ops).
-    kij = jax.vmap(_kernel_cell)(Nk, Mk, temp, pres, boxvol)
+    kij = jax.vmap(_kernel_cell)(Nk, Mk, temp, pres, boxvol) * kernel_scale
     lam = jax.vmap(_loss_frequency_cell, in_axes=(0, 0, 0, None))(
         Nk, Mk, kij, xk
     )
