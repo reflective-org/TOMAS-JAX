@@ -75,7 +75,8 @@ def _loss_frequency_cell(Nk, Mk, kij, xk):
 
 
 def coagulation_step(
-    Nk, Mk, xk, temp, pres, boxvol, dt, c_max=0.1, n_sub_cap=64
+    Nk, Mk, xk, temp, pres, boxvol, dt, c_max=0.1, n_sub_cap=64,
+    kernel_scale=1.0,
 ):
     """One coagulation step with adaptive-capped shared substeps.
 
@@ -85,13 +86,17 @@ def coagulation_step(
         c_max: max fraction of a bin's content lost per substep (accuracy
             knob; 0.05 keeps significant bins within ~1% of converged)
         n_sub_cap: static cap on the shared substep count
+        kernel_scale: free multiplier on the coagulation kernel (the fast
+            counterpart of the full model's coag_kernel_scale, AD-7.2).
+            Applied to the frozen kij, so the adaptive substep count
+            scales with it. 1.0 is exact (x*1.0 == x), i.e. bit-identical.
 
     Returns:
         (Nk, Mk, overflow, cap_hit, n_sub) — overflow is the mass
         [kg/cell] lost past the top bin this step, shape (C, 2); cap_hit
         is a bool scalar; n_sub the shared substep count actually run.
     """
-    kij = jax.vmap(_kernel_cell)(Nk, Mk, temp, pres, boxvol)
+    kij = jax.vmap(_kernel_cell)(Nk, Mk, temp, pres, boxvol) * kernel_scale
 
     lam = jax.vmap(_loss_frequency_cell, in_axes=(0, 0, 0, None))(
         Nk, Mk, kij, xk

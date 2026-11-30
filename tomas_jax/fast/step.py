@@ -51,6 +51,7 @@ def fast_step(
     coag_sub_cap=64,
     coag_c_max=0.1,
     coag_pallas=None,
+    coag_kernel_scale=1.0,
 ):
     """Advance a FastState by one outer step of dt seconds.
 
@@ -68,6 +69,8 @@ def fast_step(
             reference; pass 256 for the lower-error setting (1.0e-5) at
             ~35% more wall time on stiff-cell workloads.
         coag_c_max: coagulation stability Courant factor.
+        coag_kernel_scale: free multiplier on the coagulation kernel
+            (sensitivity knob, mirrors the full model's coag_kernel_scale).
         coag_pallas: fused Triton kernel for the coagulation substep
             loop (~3x faster at high substep counts, reassociation-level
             differences — see fast/coagulation_pallas). Default None =
@@ -108,6 +111,7 @@ def fast_step(
     Nk, Mk, coag_overflow, coag_cap_hit, coag_n_sub = coag_fn(
         Nk, Mk, xk, temp, pres, boxvol, dt,
         c_max=coag_c_max, n_sub_cap=coag_sub_cap,
+        kernel_scale=coag_kernel_scale,
     )
 
     # 5. Condensation (PPM, global-max capped CFL substeps)

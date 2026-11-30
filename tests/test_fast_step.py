@@ -301,3 +301,43 @@ class TestRegimes:
         assert float(jnp.sum(out.Mk[..., SRTSO4])) > float(
             jnp.sum(Mk[..., SRTSO4])
         )
+
+
+class TestCoagKernelScale:
+    """coag_kernel_scale: free multiplier on the frozen coagulation kernel."""
+
+    def test_unit_scale_bit_identical(self):
+        """x1 is exact (x * 1.0 == x): same result as not passing it."""
+        state = _lognormal_cells(6, seed=3)
+        ref, _ = fast_step(state, 360.0, oh_conc=1.5e6)
+        one, _ = fast_step(state, 360.0, oh_conc=1.5e6, coag_kernel_scale=1.0)
+        assert jnp.array_equal(ref.Nk, one.Nk)
+        assert jnp.array_equal(ref.Mk, one.Mk)
+        assert jnp.array_equal(ref.Gc, one.Gc)
+
+    @pytest.mark.parametrize("scale", [0.5, 2.0])
+    def test_loss_scales_with_kernel(self, scale):
+        """Tiny dt: one substep, linear regime, so the number lost to
+        coagulation scales exactly with the kernel multiplier."""
+        state = _lognormal_cells(6, seed=4, n_range=(1e4, 1e6))
+        args = (state.Nk, state.Mk, state.xk, state.temp, state.pres,
+                state.boxvol, 1e-3)
+        n0 = float(jnp.sum(state.Nk))
+        d1 = n0 - float(jnp.sum(coagulation_step(*args, kernel_scale=1.0)[0]))
+        ds = n0 - float(jnp.sum(coagulation_step(*args, kernel_scale=scale)[0]))
+        assert d1 > 0
+        assert ds / d1 == pytest.approx(scale, rel=1e-6)
+
+    def test_run_fast_forwards_scale(self):
+        """run_fast passes coag_kernel_scale through to fast_step; a larger
+        kernel removes more particles and the sulfur budget still closes."""
+        state = _lognormal_cells(4, seed=5)
+        s0 = _total_S(state)
+        outs = {}
+        for scale in (0.5, 1.0, 2.0):
+            out, diags = run_fast(state, n_steps=5, dt=360.0, oh_conc=1.5e6,
+                                  coag_sub_cap=1024, coag_kernel_scale=scale)
+            s1 = _total_S(out, ovf_so4=float(np.sum(diags["overflow_so4"])))
+            assert s1 == pytest.approx(s0, rel=1e-9)
+            outs[scale] = float(jnp.sum(out.Nk))
+        assert outs[2.0] < outs[1.0] < outs[0.5]
