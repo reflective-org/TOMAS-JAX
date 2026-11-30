@@ -12,16 +12,36 @@ Two opt-in `make_step` options (2026-11-05). With both at their defaults, `make_
 ## Recommended settings
 
 ```python
-make_step(processes, cond_method='ppm_jit',
-          gas_substep='adaptive',       # gas_substep_frac = 0.1
-          coag_solver='heun_adaptive',  # coag_interval_frac = 0.01 (default)
-          split_chemistry=True)         # only required for fixed-dt references
+from tomas_jax.solvers.condensation import make_step
+from tomas_jax.physics.nucleation import default_nucleation_params
+from tomas_jax.physics.water_equilibrium import WATER_SCHEME_H2SO4
+
+step = make_step(['so2_chemistry', 'nucleation', 'coagulation', 'condensation'],
+                 cond_method='ppm_jit',
+                 gas_substep='adaptive',       # gas_substep_frac = 0.1; chemistry is split inside
+                 coag_solver='heun_adaptive',  # coag_interval_frac = 0.01 (default)
+                 gas_max_substeps=65536,       # for outer dt = 360 s (default 16384; see below)
+                 sparse_density=1770.0,        # the grid density
+                 water_scheme=WATER_SCHEME_H2SO4)   # Tabazadeh; stratospheric aerosol has no NH4
+
+# nucleation coefficients are an argument of the step call, not of make_step
+nucl_params = default_nucleation_params()._replace(rho_nuc=1770.0,   # grid density
+                                                   org_frac=0.0)     # pure sulfate clusters
+# outer dt = 360 s, as in the tropics-grid runs (`ha_f0.1_360`); 60 s also works, see below
+Nk, Mk, Gc = step(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, 360.0,
+                  oh_conc=1e6, fion=10.0, nucl_params=nucl_params)
+
+# Fixed dt instead (a prescribed dt, e.g. the validation references): the same make_step with
+#   gas_substep=None, split_chemistry=True
+# (`split_chemistry=True` with `gas_substep='adaptive'` raises: the adaptive path always splits)
 ```
 
-- `gas_substep='adaptive'` with f = 0.1 (`gas_substep_frac`): passes every cell of the 80-bin validation grid.
+`sparse_density`, `water_scheme` and `nucl_params` are the settings of the validation runs, not the library defaults (Fortran parity); they are documented in [stratosphere_setup.md](stratosphere_setup.md) and [water_uptake.md](water_uptake.md). `split_chemistry=True` is not redundant at a prescribed dt: without it a fixed-dt run is first order in dt through the H₂SO₄ that nucleation sees (see [Split chemistry](#split-chemistry)).
+
+- `gas_substep='adaptive'` with f = 0.1 (`gas_substep_frac`), outer dt 360 s, `heun_adaptive`, tropical grid (13–25 km × SO₂ 10 pptv–100 ppmv, 24 h): 48/48 cells valid at 40 bins (L1 N ≤ 0.05 at 6 h and 24 h, no cap) and 47/48 at 80 bins. The one failure, 13 km / 0.1 ppbv (L1 N 0.086 at 6 h), also fails with `euler_adaptive` and `euler_fixed`, so it is not a coagulation effect ([grid](#recommended-coagulation-solver-2026-11-23)).
 - `coag_solver='heun_adaptive'`: lowest L1 N error; fastest at 40 bins with high SO2, 1.4× slower than `euler_adaptive` at 80 bins ([details](#recommended-coagulation-solver-2026-11-23)).
 - `coag_interval_frac` 0.01 (default); do not raise it.
-- Scale `gas_max_substeps` with the outer dt (~41,000 per 600 s at 217 K / 100 ppmv); a binding cap warns and gives a wrong answer.
+- Scale `gas_max_substeps` with the outer dt (~41,000 per 600 s at 217 K / 100 ppmv); a binding cap warns and gives a wrong answer. The default 16384 covered every cell of the 360 s tropical grid (no gas cap, 100 ppmv included), but the 360 s GPU benchmarks (CESM cells, injection plumes: `heun_sort_gpu.py`, `heun_cesm_gpu_batch.py`) use 65536, and so does the snippet above: 190 K / 100 ppmv needs ~5700 per 60 s, which would be ~34,000 per 360 s if it scales with dt (not run at 360 s). Check `info['hit_cap']` (`return_substep_info=True`) or watch for `GasSubstepCapWarning`.
 - `ad_mode='reverse'` for `jax.grad`; do not combine it with `gas_substep='adaptive'` and `vmap`.
 - Defaults (`euler_fixed`, no gas sub-stepping) stay bit-identical to Fortran.
 
