@@ -1,6 +1,6 @@
 # TOMAS Fortran → JAX Port — Status, Gaps, and Roadmap
 
-*As of v0.2.0 (2026-04-13)*
+*As of v0.2.0 (2026-04-13). Updated 2026-11-12 for the Kelvin-effect assessment; other sections still describe v0.2.0.*
 
 ---
 
@@ -110,7 +110,7 @@ See `docs/AUDIT_JAX_VS_FORTRAN.md` for the consolidated audit (JIT status, compr
 | Physics | Priority | Effort | Notes |
 |---|---|---|---|
 | VBS organic condensation | HIGH | 1-2 weeks | Saturation-dependent partitioning. Prototype on `vbs-soa` branch but broken |
-| Kelvin effect | HIGH | 2-3 days | Curvature correction exp(4sM/RTrDp). Critical for <10nm growth |
+| Kelvin effect | DONE for SOA / NOT NEEDED for H2SO4 | — | SOA: vbs-jax Kelvin factor (σ = 0.025 N/m). H2SO4 stays nonvolatile (Fortran parity): in the SAI plume the growth lost is ≤ 6e-4 at 1.7 nm, ≤ 5e-4 over AFGL tropical 13–22 km; background air ~3 % at 1.7 nm at 217 K, up to 28 % at 22 km, ≤ 2 % at ≥ 3 nm (`benchmarks/python/h2so4_kelvin_driving_force.py`, `h2so4_mass_rate.py`, [missing_physics.md](missing_physics.md) #3). Needed for new low-volatility species (ELVOC, HIO3) and for H2SO4 above ~22 km in background air or above ~240 K |
 | Dry deposition | MEDIUM | 3-5 days | Size-dependent removal (Stokes settling + diffusion) |
 | Equilibrium partitioning | MEDIUM | 1 week | Implicit solver for semi-volatile organics |
 
@@ -244,7 +244,7 @@ loginit.f                  ->  conftest.py (make_lognormal)
 2. Add unit tests for `mnfix_jax.py` (direct coverage)
 
 ### Phase B — Missing Essential Physics (2-3 weeks)
-3. Implement Kelvin effect for sub-10nm growth
+3. ~~Implement Kelvin effect for sub-10nm growth~~ — done for SOA (vbs-jax); not needed for H2SO4 at ≤ 240 K ([missing_physics.md](missing_physics.md) #3)
 4. Add dry deposition (size-dependent)
 5. VBS/SOA organic condensation — rewrite or fix the `vbs-soa` branch (currently broken: TFL bimodal artifacts). Needs fresh approach, possibly PPM-only backend.
 
