@@ -120,6 +120,7 @@ benchmarks/
   python/convergence_test.py  — Multi-resolution TFL vs PPM convergence (40/80 bins)
   python/coag_bin_ratio_convergence.py — Coag-only TFL vs linear sub-bin at 40/80/160/320 bins (exact constant-kernel + Brownian)
   python/coag_vdw_validation.py — vdW coagulation enhancement vs Chan & Mozurkewich (2001) Fig. 5 (digitized) and carma-jax ratios, 40-bin grid, `chan2001`/`carma-vdw` forms; needs the `validation` extra; writes benchmarks/results/coag_vdw/
+  python/coag_vdw_alam.py     — Seinfeld & Pandis / Alam (1987) / Marlow (1980) vdW enhancement (numerical integrals, viscous term) vs `chan2001`: limit factors against the Chan & Mozurkewich fits, A refitted to the Fig. 5 data (formulation-dependent: 6.5e-20 vs 7.7e-19 J), 1.7 nm - 1 um at 298 K / 1 atm and 217 K / 55 hPa (docs/coagulation_vdw.md, "Other formulations"); numpy/JAX only
   python/benchmark_nucleation_constgc.py — Nucleation full-mode benchmark (constant-gas + fixed-production)
   python/validate_so2_chemistry.py — SO2 chemistry validation (7 figures vs Sun et al. 2022, incl. stratospheric lifetime heatmaps)
   python/benchmark_so2_sensitivity.py — SO2 sensitivity benchmark (5 SO2 × 4 modes × 3 altitudes × 2 grids, 48h, 12 figures)
@@ -171,7 +172,7 @@ docs/
   dilution.md                 — Dilution/entrainment algorithm, parameters, usage
   water_uptake.md             — Water uptake schemes (bisulfate fit, Tabazadeh), water_every_process, assumptions
   coagulation_bin_ratio.md    — Why TFL fails on non-doubling grids; linear sub-bin coagulation scheme, dispatch, validation
-  coagulation_vdw.md          — Van der Waals coagulation enhancement (Chan & Mozurkewich 2001): equations, chan2001/carma forms, validation, limitations
+  coagulation_vdw.md          — Van der Waals coagulation enhancement (Chan & Mozurkewich 2001): equations, chan2001/carma-vdw forms, validation, other formulations (S&P/Alam/Marlow), limitations
   missing_physics.md          — Gap analysis of unimplemented physics
   aaar/                       — AAAR tutorial: gaschem.md, coupling.md, aerosol_step.md, soa_partitioning.md, heterogeneous.md
   future_features.md          — Planned improvements: AD, GPU, vmap, multi-species, surrogates

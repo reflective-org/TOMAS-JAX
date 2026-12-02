@@ -54,6 +54,20 @@ Papers and textbooks referenced in the TOMAS-JAX codebase, organized by topic.
 
 - Chan, T. W. and Mozurkewich, M.: Measurement of the coagulation rate constant for sulfuric acid particles as a function of particle size using tandem differential mobility analysis. *J. Aerosol Sci.*, 32, 321–339, https://doi.org/10.1016/S0021-8502(00)00081-1, 2001.
 
+- Alam, M. K.: The effect of van der Waals and viscous forces on aerosol coagulation. *Aerosol Sci. Technol.*, 6, 41–52, https://doi.org/10.1080/02786828708959118, 1987.
+
+- Hirschfelder, J. O., Curtiss, C. F., and Bird, R. B.: *Molecular Theory of Gases and Liquids*. Wiley, New York, 1954. Cited by Seinfeld & Pandis for the molecular constants behind the Hamaker constant; not consulted directly.
+
+- Jacobson, M. Z. and Seinfeld, J. H.: Evolution of nanoparticle size and mixing state near the point of emission. *Atmos. Environ.*, 38, 1839–1850, 2004. Source of the Seinfeld & Pandis / Alam / Marlow formulation in `benchmarks/python/coag_vdw_alam.py` (their Eqs. 7–11).
+
+- Marlow, W. H.: Derivation of aerosol collision rates for singular attractive contact potentials. *J. Chem. Phys.*, 73, 6284–6287, https://doi.org/10.1063/1.440126, 1980a.
+
+- Marlow, W. H.: Lifshitz–van der Waals forces in aerosol particle collisions. I. Introduction: Water droplets. *J. Chem. Phys.*, 73, 6288–6295, https://doi.org/10.1063/1.440127, 1980b. Abstract only consulted.
+
+- Marlow, W. H.: Size effects in aerosol particle interactions: the van der Waals potential and collision rates. *Surface Science*, 106, 529–537, 1981. Not accessed; citation from Jacobson & Seinfeld (2004).
+
+- Svensmark, J., Shaviv, N. J., Enghoff, M. B., and Svensmark, H.: The Ion and Charged Aerosol Growth Enhancement (ION-CAGE) code: a numerical model for the growth of charged and neutral aerosols. *JGR-Atmospheres*, 2020 (arXiv:1909.12784). Appendix A writes out the same formulation with the Chan & Mozurkewich A.
+
 - Sceats, M. G.: Brownian coagulation in aerosols — the role of long range forces. *J. Colloid Interface Sci.*, 129, 105–112, https://doi.org/10.1016/0021-9797(89)90419-0, 1989. Cited only through Chan & Mozurkewich (2001), who give the fits and transition formula used in `docs/coagulation_vdw.md`; not consulted directly.
 
 ---

@@ -36,17 +36,25 @@ import sys
 
 import numpy as np
 
+# carma-jax is needed by main() only; the data and paper formulas below are
+# also imported by coag_vdw_alam.py, which must not depend on it.
 try:
     import carma  # noqa: F401
     from carma.setup_ckern import setup_ckern_jit
     from carma.setup_vf import setup_vf_jit
     from carma.constants import BK as BK_CARMA, PI as PI_CARMA
+    _CARMA_IMPORT_ERROR = None
 except ImportError as e:  # pragma: no cover
-    raise ImportError(
-        "carma-jax is required for coag_vdw_validation (panel b overlay). "
-        "Install it with `uv sync --extra dev --extra validation` "
-        "(carma-jax @ git+https://github.com/reflective-org/carma-jax@a2dc083)."
-    ) from e
+    _CARMA_IMPORT_ERROR = e
+
+
+def _require_carma():
+    if _CARMA_IMPORT_ERROR is not None:
+        raise ImportError(
+            "carma-jax is required for coag_vdw_validation. "
+            "Install it with `uv sync --extra dev --extra validation` "
+            "(carma-jax @ git+https://github.com/reflective-org/carma-jax@a2dc083)."
+        ) from _CARMA_IMPORT_ERROR
 
 import jax.numpy as jnp
 import matplotlib
@@ -251,6 +259,7 @@ def carma_ratio(Dp, T, P, rho, sqrt2=False):
 
 # ---------------------------------------------------------------------------
 def main():
+    _require_carma()
     os.makedirs(OUT_DIR, exist_ok=True)
     data = np.array([(r, k, s) for _, r, k, s in FIG5_DATA])
     marks = [m for m, *_ in FIG5_DATA]

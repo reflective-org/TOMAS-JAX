@@ -191,6 +191,88 @@ rescales kernels.
     missing E0 takes away, with a different size dependence (2% low at 20 nm,
     14% high at 65 nm).
 
+## Other formulations: Seinfeld & Pandis, Alam, Marlow
+
+Seinfeld & Pandis (Appendix 13.A) do not use the Chan & Mozurkewich fits. As
+written out by Jacobson & Seinfeld (2004, Eqs. 7-11) and copied by ION-CAGE
+(Svensmark et al. 2020, Eqs. A.4-A.13), their formulation is:
+
+    E(r) = -A/6 [2 a_i a_j/(r^2 - R^2) + 2 a_i a_j/(r^2 - (a_i - a_j)^2)
+                 + ln((r^2 - R^2)/(r^2 - (a_i - a_j)^2))]          (Hamaker, unretarded)
+    W_k  = -1/(2 R^2 kT) int_R^inf (E' + r E'') exp[-(r E'/2 + E)/kT] r^2 dr   (Marlow 1980)
+    W_c  = [R int_R^inf (D_inf/D(r)) exp(E/kT) r^-2 dr]^-1                      (continuum)
+    D_inf/D = 1 + 2.6 a_i a_j/R^2 sqrt(a_i a_j/(R (r - R))) + a_i a_j/(R (r - R))  (viscous)
+    V    = W_c (1 + Kn_D)/(1 + (W_c/W_k) Kn_D),  Kn_D = 4 D_ij/(c_ij R)         (Alam 1987)
+
+with R = a_i + a_j. V multiplies a Fuchs hard-sphere kernel. Jacobson & Seinfeld
+use A/kT = 20-200.
+
+`benchmarks/python/coag_vdw_alam.py` evaluates these integrals: trapezoid in
+ln(r/R - 1), the potential in r/R - 1 so contact is exact in float64,
+converged to 1e-11. It writes `benchmarks/results/coag_vdw/coag_vdw_alam.png`
+and `.npz` and checks:
+- W_c without the viscous term equals the Chan & Mozurkewich E(0) fit to 0.76%
+  (they state 0.8%). Their E(0) is therefore the plain Hamaker continuum
+  enhancement, with no viscous correction.
+- W_k = 5.20 at A/kT = 200 (Jacobson & Seinfeld: "up to a factor of five").
+  V = 3.66 for two 10 nm particles (Kn_p = 4.5) at A/kT = 200 (they say
+  about 3.75).
+
+What it shows:
+- **Free-molecular limit.** Marlow's W_k is 1.4-25% above the E(inf) fit
+  (16% at A' = 13, 21% at A' = 237). The two theories differ there, not only
+  the fit.
+- **Viscous term.** It lowers the continuum factor below 1 for A/kT < ~70
+  (0.78 at A/kT = 15.6, -> 0 as A -> 0: without attraction the lubrication
+  force stops contact). At the paper's A = 6.4e-20 J the S&P/Alam kernel is
+  below the Fuchs hard sphere for large particles (0.81 at 1 um, 298 K /
+  1 atm) and fits the Fig. 5 data no better than hard spheres (chi2/N 11.9).
+- **The Hamaker constant depends on the formulation.** Fitted to the 29
+  digitized Fig. 5 points:
+
+  | Formulation | Best A [J] | A/kT | chi2/N |
+  |---|---|---|---|
+  | `chan2001` | 6.47e-20 | 15.7 | 1.20 |
+  | S&P/Alam | 7.7e-19 | 187 | 0.93 |
+
+  The `chan2001` refit recovers the paper's 6.4e-20 J, a check on the
+  digitization. A Hamaker constant cannot be moved between the two forms:
+  each A is only meaningful inside the formulation it was fitted with.
+- **Both fit 49-127 nm, but they diverge at small sizes.** At their own
+  best-fit A, the enhancement over each one's hard spheres is:
+
+  | Condition | Smallest particles: `chan2001` | Smallest particles: S&P/Alam | 1 um equal pairs: `chan2001` | 1 um equal pairs: S&P/Alam |
+  |---|---|---|---|---|
+  | 298 K / 1 atm | 2.26 | 4.96 | 1.25 | 1.22 |
+  | 217 K / 55 hPa | 2.43 | 5.57 | 1.30 | 1.38 |
+
+  Across 1.7 nm - 1 um the S&P/Alam / `chan2001` ratio is 0.98-2.2 (298 K)
+  and 1.06-2.3 (217 K), largest where both particles are a few nm. The
+  Chan & Mozurkewich measurements (Kn_D ~ 0.25-0.9) cannot tell the two apart.
+  The free-molecular regime, which sets nucleation-mode self-coagulation,
+  is not constrained by any H2SO4/H2O data used here. This is the main
+  uncertainty in the vdW enhancement for stratospheric runs.
+
+**Hamaker constants from molecular constants (Hirschfelder et al. 1954).**
+S&P cite Hirschfelder, Curtiss & Bird for the molecular constants behind A.
+The usual route is London's: A = pi^2 C rho_i rho_j, with C the dispersion
+coefficient and rho the molecular number density, and C = 4 eps sigma^6 from
+Lennard-Jones parameters. The S&P text and Hirschfelder's tables were not
+accessible here, so the exact form S&P use is unverified. H2SO4 is unlikely
+to be in Hirschfelder's 1954 tables. A rough water estimate with the commonly
+quoted eps/k ~ 809 K and sigma ~ 2.64 A gives A ~ 1.7e-19 J (A/kT ~ 40 at
+298 K), also unverified.
+
+**Size dependence and retardation (Marlow 1980b, 1981).** Marlow (1980b)
+replaced the Hamaker potential for water droplets with the Lifshitz potential,
+which has frequency-dependent retardation. He found retardation unimportant at
+1 nm and dominant at 100 nm, for 1-1000 nm droplets at 0.1-10 atm. Marlow
+(1981, Surface Science 106, 529; not accessed, only its citation and the
+companion abstracts were read) treats the size effects of this potential on
+collision rates. Applying it to H2SO4/H2O would need that mixture's dielectric
+data. Chan & Mozurkewich estimated retardation at < 1% for their 49-127 nm
+particles.
+
 ## Limitations
 
 - No retardation (Casimir-Polder) correction: A is constant with size, which
