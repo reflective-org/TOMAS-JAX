@@ -25,12 +25,12 @@ vaporp_H2SO4_Ayers1980.F90):
     E(wt) = 4.184 (23624.8 - 1.14208e8 / ((wt - 105.318)^2 + 4798.69)) J/mol,
     a fit to Giauque et al. (1960) partial molar enthalpies (the activity term).
 Solution composition: Tabazadeh et al. (1997), tabazadeh_h2so4_wt, at the RH
-of the water vapour (scenarios.rh_from_h2o, Buck 1981 over liquid water).
+of the water vapour (rh_from_h2o below, Buck 1981 over liquid water).
 Kelvin factor exp(4 sigma v / (R T Dp)), v = M_H2SO4 / rho_solution,
 sigma = 0.08 N/m (upper end of 0.07-0.08 for 50-75 wt%: conservative).
 
 (a) 1 - 1/S vs wet diameter (1.5-100 nm) for two Phase 3 scenarios
-    (sensitivities/dunne_nuc/scenarios.py), both at fixed 217 K, 5500 Pa,
+    (SCENARIOS below, from sensitivities/dunne_nuc/scenarios.py), both at fixed 217 K, 5500 Pa,
     5 ppmv H2O -> RH 0.89 %, 72 wt%, so they differ only in H2SO4:
       sai_plume  10 ppmv SO2, hourly-mean H2SO4 6.0e7-1.0e8 cm-3;
       bg_midlat  0.02 ppbv SO2 (low H2SO4), 1.1e5-7.5e5 cm-3.
@@ -92,10 +92,25 @@ from tomas_jax.core.config import MW_H2SO4, MW_SO4
 from tomas_jax.physics.water_equilibrium import tabazadeh_h2so4_wt
 from tomas_jax.physics.radiative_forcing import h2so4_solution_density
 from sensitivities.dunne_nuc.common import TROPICAL_AFGL, DENS_INIT
-from sensitivities.dunne_nuc.scenarios import SCENARIOS, rh_from_h2o
+from tomas_jax.physics.so2_chemistry import _BUCK_A, _BUCK_B, _BUCK_C, _BUCK_D
 
 OUTDIR = os.path.join('benchmarks', 'results', 'h2so4_kelvin')
 PHASE3 = os.path.join('sensitivities', 'dunne_nuc', 'results', 'phase3')
+# The two Phase 3 stratospheric scenarios (sensitivities/dunne_nuc/scenarios.py:
+# temp [K], pres [Pa], H2O mixing ratio; only what this script uses, so it does
+# not depend on the sensitivity study).
+SCENARIOS = {
+    'bg_midlat': dict(cond=dict(temp=217.0, pres=5500.0), h2o_vmr=5.0e-6),
+    'sai_plume': dict(cond=dict(temp=217.0, pres=5500.0), h2o_vmr=5.0e-6),
+}
+
+
+def rh_from_h2o(h2o_vmr, temp, pres):
+    """RH over liquid water from an H2O mixing ratio (Buck 1981, as calc_k1_so2_oh)."""
+    tc = temp - 273.15
+    e_sat = _BUCK_A * np.exp((_BUCK_B - tc / _BUCK_D) * tc / (tc + _BUCK_C))
+    return h2o_vmr * pres / e_sat
+
 R_GAS = 8.3143          # J/mol/K (as in CARMA)
 K_B = 1.380649e-23      # J/K
 ATM = 101325.0          # Pa

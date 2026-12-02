@@ -73,12 +73,11 @@ from tomas_jax.physics.gas_properties import (calc_fuchs_sutugin_correction,
                                               calc_gas_diffusivity,
                                               calc_mean_free_path)
 from sensitivities.dunne_nuc.common import DENS_INIT
-from sensitivities.dunne_nuc.scenarios import SCENARIOS, rh_from_h2o
 
 from .h2so4_kelvin_driving_force import (K_B, OUTDIR, R_GAS, SKIP_HOURS, PHASE3,
                                          WT_SENS, WT_TABLE_MAX, _check, c_eq_flat,
                                          dry_over_wet, giauque_enthalpy, kelvin,
-                                         sanity, wt_percent)
+                                         rh_from_h2o, sanity, wt_percent)
 
 R_DRY_NM = (1.0, 10.0, 101.0, 1024.0)
 C_GRID = np.geomspace(1e5, 1e9, 400)          # molec/cm3
