@@ -80,7 +80,9 @@ from ..physics.water_equilibrium import (
 )
 from ..core.mnfix_jax import mnfix_jax
 from ..solvers.diffrax import coag_euler_step
-from ..solvers.euler import euler_step, heun_step, check_coag_kernel_scale
+from ..solvers.euler import (euler_step, heun_step, check_coag_kernel_scale,
+                             check_coag_hamaker)
+from ..physics.coagulation_kernel import check_vdw_form
 from ..solvers.gas_substep import choose_gas_substep
 from ..core.bounded_loop import loop_fori, bounded_while
 
@@ -95,7 +97,7 @@ _VALID_MAKE_STEP_KWARGS = {
     # nucleation (zhao2024)
     'hno3', 'ulvoc', 'dma', 'hio3', 'enable_masks',
     # coagulation
-    'icomp_nodiag', 'coag_kernel_scale',
+    'icomp_nodiag', 'coag_kernel_scale', 'coag_hamaker',
     # dilution
     'kdil', 'Nk_bg', 'Mk_bg', 'Gc_bg',
 }
@@ -865,7 +867,8 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
               split_chemistry=False,
               coag_n_floor=None, coag_heun_rtol=3e-3, coag_heun_atol=1e-6,
               ad_mode='forward', ppm_max_substeps=64, ppm_tangent='exact',
-              mnfix_trim=None, jit=True, cap_warnings=True):
+              mnfix_trim=None, jit=True, cap_warnings=True,
+              coag_vdw_form='chan2001'):
     """Build a step function from an ordered list of process names.
 
     The returned function has signature:
@@ -1000,6 +1003,14 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
             callbacks on, compile time and step time grow linearly with the
             batch (8192 cells: compile 217 s against 9 s and a step 5.3 s
             against 0.06 s, 2026-11-23).
+        coag_vdw_form: Static. Form of the van der Waals coagulation
+            enhancement used when the step kwarg coag_hamaker is set:
+            'chan2001' (default: the Chan & Mozurkewich 2001 kernel, Sceats
+            interpolation Eqs. 25-28 with the usual Cunningham diffusivity;
+            coag_hamaker=0 is then the paper's hard-sphere kernel, not
+            TOMAS's) or 'carma-vdw' (TOMAS kernel with CARMA/carma-jax's
+            thermal-speed scaling Einf/E0, no E0 factor). Validated here;
+            docs/coagulation_vdw.md.
 
     Returns:
         A callable step function (JIT-compiled by default).
@@ -1018,6 +1029,17 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
     outside coagulation is scaled: nucleation, the condensation sink and
     the gas sub-step criterion have no coagulation term; the coagulation
     interval length (gas_substep='adaptive') follows the scaled loss.
+
+    Runtime kwarg coag_hamaker: None (default, hard spheres, bit-identical,
+    Fortran parity) or a Hamaker constant [J] (HAMAKER_H2SO4 = 6.4e-20 in
+    physics/coagulation_kernel.py) that adds the Chan & Mozurkewich (2001)
+    van der Waals enhancement to every bin pair of every kernel, in all
+    three coag_solvers, in the form set by the factory argument
+    coag_vdw_form. A Python float or 0-d array (per cell under vmap), traced:
+    a new value does not recompile; None vs a value retraces once. A
+    concrete value that is negative or non-finite raises ValueError where
+    it can be checked (not in the jitted default-layout step, which receives
+    it traced, as for coag_kernel_scale). Differentiable (finite tangent at 0). docs/coagulation_vdw.md.
     docs/gas_substep.md.
 
     For JIT stability, always pass the same set of kwargs across calls.
@@ -1083,6 +1105,8 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
             f"Non-standard ordering may produce physically incorrect results.",
             UserWarning, stacklevel=2,
         )
+
+    check_vdw_form(coag_vdw_form)
 
     if coag_solver not in ('euler_fixed', 'euler_adaptive', 'heun_adaptive'):
         raise ValueError(f"Unknown coag_solver '{coag_solver}'. "
@@ -1220,6 +1244,7 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
 
         elif process == 'coagulation':
             coag_kernel_scale = kwargs.get('coag_kernel_scale', 1.0)
+            coag_hamaker = kwargs.get('coag_hamaker', None)
             if coag_solver == 'euler_adaptive':
                 Nk, Mk, coag_left = euler_step(
                     Nk, Mk, xk, temp, pres, boxvol, dt,
@@ -1232,6 +1257,8 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
                     return_dt_left=True,
                     n_floor=coag_n_floor,
                     coag_kernel_scale=coag_kernel_scale,
+                    coag_hamaker=coag_hamaker,
+                    coag_vdw_form=coag_vdw_form,
                 )
             elif coag_solver == 'heun_adaptive':
                 Nk, Mk, coag_left = heun_step(
@@ -1244,6 +1271,8 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
                     mnfix_trim=mnfix_trim,
                     return_dt_left=True,
                     coag_kernel_scale=coag_kernel_scale,
+                    coag_hamaker=coag_hamaker,
+                    coag_vdw_form=coag_vdw_form,
                 )
             else:
                 Nk, Mk = coag_euler_step(
@@ -1254,6 +1283,8 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
                     sparse_density=sparse_density,
                     mnfix_trim=mnfix_trim,
                     coag_kernel_scale=coag_kernel_scale,
+                    coag_hamaker=coag_hamaker,
+                    coag_vdw_form=coag_vdw_form,
                 )
             if water_every_process:
                 Mk = equilibrate_water(Mk, rh, temp, water_scheme)
@@ -1506,6 +1537,7 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
 
     def step_fn(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, **kwargs):
         check_coag_kernel_scale(kwargs.get('coag_kernel_scale', 1.0))
+        check_coag_hamaker(kwargs.get('coag_hamaker'))
         if not HAS_ORG:
             if Mk.shape[-1] != ICOMP or Gc.shape[-1] != N_GAS_SPECIES:
                 raise ValueError(
@@ -1554,6 +1586,7 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
         # jit traces every kwarg, so validate concrete values before tracing
         # and drop verified-zero gases (step_fn defaults them to 0).
         check_coag_kernel_scale(kwargs.get('coag_kernel_scale', 1.0))
+        check_coag_hamaker(kwargs.get('coag_hamaker'))
         if not HAS_ORG:
             _check_reduced_kwargs(kwargs)
             kwargs = {k: v for k, v in kwargs.items()

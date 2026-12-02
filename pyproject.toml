@@ -19,7 +19,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-xdist>=3.5",
     "ipython>=8.0",
+]
+# Validation against the carma-jax coagulation code (tests/test_coag_vdw_carma_jax.py)
+validation = [
+    "carma-jax @ git+https://github.com/reflective-org/carma-jax@a2dc083af91142a059210a75d6240e8daa4837df",
 ]
 web = [
     "fastapi>=0.110",

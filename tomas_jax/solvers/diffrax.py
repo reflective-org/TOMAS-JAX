@@ -19,7 +19,8 @@ from ..physics.coagulation_kernel import calc_coagulation_kernel
 from ..physics.coagulation_rates import calc_coagulation_rates
 from ..core.mnfix_jax import mnfix_jax
 from ..core.config import ICOMP_NODIAG
-from .euler import check_coag_kernel_scale
+from .euler import check_coag_kernel_scale, check_coag_hamaker
+from ..physics.coagulation_kernel import check_vdw_form
 
 # Optimized Argument Container
 class CoagArgs(NamedTuple):
@@ -54,6 +55,8 @@ def diffrax_step(
     atol: float = 1e-10,
     return_status: bool = False,
     return_overflow: bool = False,
+    coag_hamaker=None,
+    coag_vdw_form: str = 'chan2001',
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Integrate coagulation over timestep dt using Tsit5 adaptive solver.
 
@@ -67,11 +70,17 @@ def diffrax_step(
         return_overflow: If True, returns overflow mass [kg/cell] that
             overflowed the top bin, shape (icomp,). Approximated using
             the overflow rate at the start of each chunk.
+        coag_hamaker: None (default, hard spheres, bit-identical) or a
+            Hamaker constant [J]: Chan & Mozurkewich (2001) van der Waals
+            enhancement; coag_vdw_form (static) 'chan2001' or 'carma-vdw'.
     """
+    check_coag_hamaker(coag_hamaker)
+    check_vdw_form(coag_vdw_form)
 
     # 1. Physics Setup
     Dpk, Dk, ck = calc_particle_properties(Nk, Mk, temp, pres)
-    kij = calc_coagulation_kernel(Dpk, Dk, ck, boxvol)
+    kij = calc_coagulation_kernel(Dpk, Dk, ck, boxvol, temp, coag_hamaker,
+                                  coag_vdw_form, pres=pres)
 
     dt_chunk = dt / n_substeps
 
@@ -150,6 +159,8 @@ def coag_euler_step(
     sparse_density=None,
     mnfix_trim: bool = False,
     coag_kernel_scale=1.0,
+    coag_hamaker=None,
+    coag_vdw_form='chan2001',
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Fixed-step forward Euler coagulation solver (scan-fusable).
 
@@ -170,11 +181,17 @@ def coag_euler_step(
             sensitivity knob (default 1.0 = unscaled, bit-identical). A
             scalar or 0-d array, may be traced (no recompile on a new value);
             a concrete value < 0 or non-finite raises ValueError.
+        coag_hamaker: None (default, hard spheres, bit-identical) or a
+            Hamaker constant [J]: Chan & Mozurkewich (2001) van der Waals
+            enhancement; coag_vdw_form (static) 'chan2001' or 'carma-vdw'.
     """
     check_coag_kernel_scale(coag_kernel_scale)
+    check_coag_hamaker(coag_hamaker)
+    check_vdw_form(coag_vdw_form)
     # Pre-compute coagulation kernel (once per timestep)
     Dpk, Dk, ck = calc_particle_properties(Nk, Mk, temp, pres, sparse_density)
-    kij = calc_coagulation_kernel(Dpk, Dk, ck, boxvol) * coag_kernel_scale
+    kij = calc_coagulation_kernel(Dpk, Dk, ck, boxvol, temp, coag_hamaker,
+                                  coag_vdw_form, pres=pres) * coag_kernel_scale
 
     dt_sub = dt / n_substeps
 

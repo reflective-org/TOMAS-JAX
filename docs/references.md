@@ -52,6 +52,10 @@ Papers and textbooks referenced in the TOMAS-JAX codebase, organized by topic.
 
 - Tabazadeh, A., Toon, O. B., Clegg, S. L., and Hamill, P.: A new parameterization of H2SO4/H2O aerosol composition: Atmospheric implications. *Geophys. Res. Lett.*, 24, 1931–1934, https://doi.org/10.1029/97GL01879, 1997.
 
+- Chan, T. W. and Mozurkewich, M.: Measurement of the coagulation rate constant for sulfuric acid particles as a function of particle size using tandem differential mobility analysis. *J. Aerosol Sci.*, 32, 321–339, https://doi.org/10.1016/S0021-8502(00)00081-1, 2001.
+
+- Sceats, M. G.: Brownian coagulation in aerosols — the role of long range forces. *J. Colloid Interface Sci.*, 129, 105–112, https://doi.org/10.1016/0021-9797(89)90419-0, 1989. Cited only through Chan & Mozurkewich (2001), who give the fits and transition formula used in `docs/coagulation_vdw.md`; not consulted directly.
+
 ---
 
 ## Numerical Methods — Coagulation

@@ -4,6 +4,17 @@ This file tracks all significant changes to the TOMAS-JAX codebase. Entries are 
 
 ---
 
+## 2026-12-01 (Tue) PST — van der Waals coagulation enhancement (`coag_hamaker`, `coag_vdw_form`)
+
+- **Added:** Chan & Mozurkewich (2001) enhancement of the Brownian kernel. `physics/coagulation_kernel.py`: `calc_vdw_enhancement` (E0, Einf; double-where square roots), `check_vdw_form`, constants `VDW_*`, `HAMAKER_H2SO4`; `calc_coagulation_kernel` and `calc_single_kernel_element` take `temp`, `hamaker`, `vdw_form`. `coag_euler_step`, `euler_step`, `heun_step`, `diffrax_step` pass them; `make_step` has the runtime step kwarg `coag_hamaker` (traced) and the static factory arg `coag_vdw_form` (`'chan2001'` default, `'carma-vdw'` = no E0 factor, as in CARMA Fortran and carma-jax). `euler.check_coag_hamaker`.
+- **`'chan2001'` is the paper's kernel:** Sceats interpolation (Eqs. 25-28) with the usual Cunningham diffusivity (`calc_cunningham_diffusivity`, `CC_A/B/C`); `calc_coagulation_kernel(..., pres=)` (the solvers pass `pres`). A first version scaled the enhancement into TOMAS's Dahneke kernel (Phillips slip) and sat 8-13% below the paper's curve; the paper's kernel matches it to 0.1%. `'carma-vdw'` stays in TOMAS's kernel. With `'chan2001'`, `coag_hamaker=0.0` is the paper's hard-sphere kernel (0.96-1.18x TOMAS's on the 40-bin grid), not the `None` path.
+- **Default unchanged:** `coag_hamaker=None` is bit-identical for every solver (jit and not, `heun_adaptive` with adaptive gas sub-steps).
+- **Files:** `tests/test_coag_vdw.py`, `tests/test_coag_vdw_carma_jax.py`, `benchmarks/python/coag_vdw_validation.py`, `docs/coagulation_vdw.md`; `pyproject.toml` gains the `validation` extra (carma-jax at a2dc083).
+- **Known:** no retardation, one Hamaker constant for all compositions; the jitted default-layout step cannot check a negative `coag_hamaker` (traced); the tangent at A = 0 is finite but not the one-sided derivative; `'carma-vdw'` matches carma-jax only qualitatively in the transition regime (Dahneke vs Fuchs form); `'chan2001'` does not reduce to TOMAS's hard-sphere kernel at A = 0.
+- **Next:** composition-dependent Hamaker constant; optional retardation correction.
+
+---
+
 ## 2026-11-25 (Wed) 12:35 PST — `coag_kernel_scale`: coagulation-kernel multiplier in all three coag solvers
 
 - **Added:** runtime kwarg `coag_kernel_scale` of the `make_step` step function (`_VALID_MAKE_STEP_KWARGS`, coagulation group), passed to `coag_euler_step` (`euler_fixed`), `euler_step` (`euler_adaptive`: initial and every recomputed kernel) and `heun_step` (`heun_adaptive`: kernel of every iteration), each of which multiplies `calc_coagulation_kernel(...)` by it. Default 1.0. Same name and `coag_euler_step` signature as Ali's 39535ea (PR #33, `feat/dev-sai-coupling`), so the two merge trivially. For coagulation sensitivity runs of AIDE-SAI's `cesm_adaptive_substep` preset (the fast engine's `FAST_COAG_SCALE` counterpart).

@@ -44,6 +44,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 git clone https://github.com/aliakherati/tomas-jax.git
 cd tomas-jax
 uv sync --extra dev       # Install all dependencies from lockfile
+uv sync --extra dev --extra validation   # Also carma-jax (tests/test_coag_vdw_carma_jax.py, benchmarks/python/coag_vdw_validation.py)
 ```
 
 ### With pip
@@ -476,6 +477,7 @@ python -m pytest tests/test_nucleation.py tests/test_ppm_condensation.py -q
 | [Zhao 2024 Nucleation](docs/zhao2024_nucleation.md) | 11-mechanism NPF scheme, per-mechanism parameters |
 | [PPM Condensation](docs/ppm_condensation.md) | PPM algorithm: reconstruction, flux, analytical mass integrals |
 | [24h Benchmarks](docs/24h_benchmark.md) | 50-scenario benchmark suite, Fortran comparison methodology |
+| [Van der Waals coagulation](docs/coagulation_vdw.md) | Opt-in Chan & Mozurkewich 2001 enhancement (`coag_hamaker`, `coag_vdw_form`), validation, limitations |
 | [SO2 Chemistry](docs/so2_chemistry.md) | Sun et al. 2022 Troe formalism, diurnal OH, validation |
 | [Missing Physics](docs/missing_physics.md) | Gap analysis: VBS, Kelvin effect, deposition, chemistry, etc. |
 | [Future Features](docs/future_features.md) | GPU acceleration, autodiff, vmap, learned surrogates |

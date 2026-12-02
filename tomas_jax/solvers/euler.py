@@ -22,7 +22,7 @@ from functools import partial
 from typing import Tuple, Optional
 
 from ..physics.properties import calc_particle_properties
-from ..physics.coagulation_kernel import calc_coagulation_kernel
+from ..physics.coagulation_kernel import calc_coagulation_kernel, check_vdw_form
 from ..physics.coagulation_rates import calc_coagulation_rates
 from ..core.mnfix_jax import mnfix_jax
 from ..core.mnfix_fortran import mnfix_fortran
@@ -40,6 +40,17 @@ def check_coag_kernel_scale(coag_kernel_scale):
     if not np.all(np.isfinite(v) & (v >= 0.0)):
         raise ValueError(
             f"coag_kernel_scale must be finite and >= 0, got {coag_kernel_scale!r}")
+
+
+def check_coag_hamaker(coag_hamaker):
+    """Raise ValueError for a concrete coag_hamaker that is not None, or
+    finite and >= 0. A traced value passes (cannot be checked)."""
+    if coag_hamaker is None or isinstance(coag_hamaker, jax.core.Tracer):
+        return
+    v = np.asarray(coag_hamaker)
+    if not np.all(np.isfinite(v) & (v >= 0.0)):
+        raise ValueError(
+            f"coag_hamaker must be None or finite and >= 0, got {coag_hamaker!r}")
 
 
 def _compute_adaptive_dt(
@@ -113,6 +124,8 @@ def euler_step(
     return_dt_left: bool = False,
     n_floor=None,
     coag_kernel_scale=1.0,
+    coag_hamaker=None,
+    coag_vdw_form='chan2001',
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Forward Euler integration of coagulation over timestep dt.
 
@@ -158,6 +171,11 @@ def euler_step(
             applied to the initial kernel and to every recomputed one. A
             scalar or 0-d array, may be traced (no recompile on a new value);
             a concrete value < 0 or non-finite raises ValueError.
+        coag_hamaker: None (default, hard spheres, bit-identical) or a
+            Hamaker constant [J] (e.g. HAMAKER_H2SO4) switching on the
+            Chan & Mozurkewich (2001) van der Waals enhancement in every
+            kernel; traced scalar allowed. coag_vdw_form (static): 'chan2001'
+            or 'carma-vdw' (docs/coagulation_vdw.md).
 
     Returns:
         Nk_final: Updated number concentration
@@ -171,10 +189,13 @@ def euler_step(
                 else partial(mnfix_jax, trim=mnfix_trim))
 
     check_coag_kernel_scale(coag_kernel_scale)
+    check_coag_hamaker(coag_hamaker)
+    check_vdw_form(coag_vdw_form)
 
     # Initial kernel computation
     Dpk, Dk, ck = calc_particle_properties(Nk, Mk, temp, pres, sparse_density)
-    kij = calc_coagulation_kernel(Dpk, Dk, ck, boxvol) * coag_kernel_scale
+    kij = calc_coagulation_kernel(Dpk, Dk, ck, boxvol, temp, coag_hamaker,
+                                  coag_vdw_form, pres=pres) * coag_kernel_scale
 
     # State for while_loop: (Nk, Mk, kij, time_elapsed, substep_count)
     def cond_fn(state):
@@ -188,7 +209,9 @@ def euler_step(
         def recompute():
             Dpk_new, Dk_new, ck_new = calc_particle_properties(
                 Nk_s, Mk_s, temp, pres, sparse_density)
-            return (calc_coagulation_kernel(Dpk_new, Dk_new, ck_new, boxvol)
+            return (calc_coagulation_kernel(Dpk_new, Dk_new, ck_new, boxvol,
+                                            temp, coag_hamaker, coag_vdw_form,
+                                            pres=pres)
                     * coag_kernel_scale)
 
         kij_use = jax.lax.cond(
@@ -255,6 +278,8 @@ def heun_step(
     safety: float = 0.9,
     fac_max: float = 5.0,
     coag_kernel_scale=1.0,
+    coag_hamaker=None,
+    coag_vdw_form='chan2001',
 ):
     """Error-controlled Heun (explicit trapezoid) coagulation over dt.
 
@@ -280,12 +305,17 @@ def heun_step(
     (default 1.0, bit-identical; may be traced; concrete < 0 raises). The
     controller sees the scaled rates, so its steps are ~1/scale as long
     (~scale times as many for the same interval).
+    coag_hamaker / coag_vdw_form: van der Waals enhancement in the kernel of
+    every iteration (None = off, bit-identical; see euler_step).
     """
     check_coag_kernel_scale(coag_kernel_scale)
+    check_coag_hamaker(coag_hamaker)
+    check_vdw_form(coag_vdw_form)
 
     def kernel(N, M):
         Dpk, Dk, ck = calc_particle_properties(N, M, temp, pres, sparse_density)
-        return calc_coagulation_kernel(Dpk, Dk, ck, boxvol) * coag_kernel_scale
+        return calc_coagulation_kernel(Dpk, Dk, ck, boxvol, temp, coag_hamaker,
+                                       coag_vdw_form, pres=pres) * coag_kernel_scale
 
     def cond_fn(state):
         t, n_it = state[2], state[5]
