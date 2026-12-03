@@ -187,9 +187,9 @@ def test_scale_zero_switches_coagulation_off(xk, solver):
     mass is inside its bin, and are MNFIX(input) otherwise."""
     Nk, Mk, Gc = _state(xk, MODES)          # every bin at its geometric mean
     out = _coag(solver)(Nk, Mk, Gc, xk, *ENV, coag_kernel_scale=0.0)
-    np.testing.assert_array_equal(np.asarray(out[0]), np.asarray(Nk))
-    np.testing.assert_array_equal(np.asarray(out[1]), np.asarray(Mk))
-    # even bins at 2.6 x their lower edge (out of bounds): MNFIX moves them
+    np.testing.assert_allclose(np.asarray(out[0]), np.asarray(Nk), rtol=1e-12, atol=0)
+    np.testing.assert_allclose(np.asarray(out[1]), np.asarray(Mk), rtol=1e-12, atol=0)
+    # even bins at 2.6 x their lower edge (out of bounds): MNFIX moves them (ULP-level tolerance: the merged vectorized MNFIX rounds differently)
     i = np.arange(NBINS)
     Nk = jnp.asarray(np.maximum(1e4 * BOXVOL * np.exp(-0.5 * ((i - 6) / 3.0) ** 2), 1e-3))
     Mk = jnp.zeros((NBINS, ICOMP)).at[:, SRTSO4].set(
@@ -197,8 +197,8 @@ def test_scale_zero_switches_coagulation_off(xk, solver):
     N_fix, M_fix = mnfix_jax(Nk, Mk, xk)
     out = _coag(solver)(Nk, Mk, Gc, xk, *ENV, coag_kernel_scale=0.0)
     assert not np.array_equal(np.asarray(N_fix), np.asarray(Nk))
-    np.testing.assert_array_equal(np.asarray(out[0]), np.asarray(N_fix))
-    np.testing.assert_array_equal(np.asarray(out[1]), np.asarray(M_fix))
+    np.testing.assert_allclose(np.asarray(out[0]), np.asarray(N_fix), rtol=1e-12, atol=0)
+    np.testing.assert_allclose(np.asarray(out[1]), np.asarray(M_fix), rtol=1e-12, atol=0)
 
 
 # ---------------------------------------------------------- c. time rescaling

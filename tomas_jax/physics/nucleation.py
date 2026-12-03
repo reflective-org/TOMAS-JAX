@@ -78,7 +78,7 @@ def _apply_nucleation(Nk, Mk, Gc, fn, boxvol, dt, nuc_org_mass_frac,
     dN = fn * boxvol * dt
 
     # Mass added to bin 0
-    dM_total = fn * _MNUC * boxvol * dt
+    dM_total = fn * mnuc * boxvol * dt
     dM_so4 = (1.0 - nuc_org_mass_frac) * dM_total
     dM_org = nuc_org_mass_frac * dM_total
 
@@ -91,12 +91,12 @@ def _apply_nucleation(Nk, Mk, Gc, fn, boxvol, dt, nuc_org_mass_frac,
 
         # Gas-limited: consume all gas; clusters keep their composition
         dM_so4_clamped = gc_so4 * (MW_SO4 / MW_H2SO4)
-        so4_per_cluster = (1.0 - nuc_org_mass_frac) * _MNUC
+        so4_per_cluster = (1.0 - nuc_org_mass_frac) * mnuc
         has_so4 = so4_per_cluster > 0.0
         dN_clamped = jnp.where(
             has_so4,
             dM_so4_clamped / jnp.where(has_so4, so4_per_cluster, 1.0), 0.0)
-        dM_org_clamped = dN_clamped * nuc_org_mass_frac * _MNUC
+        dM_org_clamped = dN_clamped * nuc_org_mass_frac * mnuc
     else:
         # Check if gas can supply the SO4 mass
         # Fortran depletes Gc by the SO4 mass added (without 98/96 MW correction)
@@ -108,12 +108,12 @@ def _apply_nucleation(Nk, Mk, Gc, fn, boxvol, dt, nuc_org_mass_frac,
 
         # Clamped values (Fortran: use all available gas, convert H2SO4→SO4)
         dM_so4_clamped = gc_so4 * (96.0 / 98.0)
-        dN_clamped = dM_so4_clamped / _MNUC
+        dN_clamped = dM_so4_clamped / mnuc
 
         # Clamp organic mass proportionally when gas supply limits nucleation.
         # Without this, dM_org uses the full (enormous) fn while dN is clamped
         # to a tiny value, creating particles with avg mass >> bin boundary.
-        dM_org_clamped = dN_clamped * nuc_org_mass_frac * _MNUC
+        dM_org_clamped = dN_clamped * nuc_org_mass_frac * mnuc
 
     # Select clamped or normal path
     dN_final = jnp.where(need_clamp, dN_clamped, dN)

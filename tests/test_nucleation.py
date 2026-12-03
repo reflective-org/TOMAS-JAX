@@ -27,6 +27,7 @@ from tomas_jax.physics.nucleation import (
     _K16_T_REF, _K16_T_SCALE,
     _ORG_SA_K,
     ZHAO2024_ALL_ENABLED, ZHAO2024_DUNNE_ONLY,
+    DEFAULT_NUCLEATION_PARAMS, _cluster_mass,
 )
 
 
@@ -833,3 +834,40 @@ def test_make_step_zhao2024_substeps_follow_zhao_rate(xk):
         return float(jnp.sum(s[0]))
 
     assert abs(run(60.0, 1) / run(0.1, 600) - 1.0) < 0.1
+
+
+class TestClusterMassParams:
+    """params.r_nuc_nm / rho_nuc set the nucleated cluster mass in every path."""
+
+    @pytest.mark.parametrize("molar", [False, True])
+    @pytest.mark.parametrize("gas_limited", [False, True])
+    def test_mass_per_cluster_follows_params(self, xk, molar, gas_limited):
+        p = DEFAULT_NUCLEATION_PARAMS._replace(
+            r_nuc_nm=DEFAULT_NUCLEATION_PARAMS.r_nuc_nm * 2.0)
+        mnuc = float(_cluster_mass(p))
+        assert mnuc == pytest.approx(8.0 * float(_cluster_mass(
+            DEFAULT_NUCLEATION_PARAMS)), rel=1e-12)
+        Nk = jnp.ones(NBINS) * 1e6
+        Mk = jnp.zeros((NBINS, ICOMP))
+        Mk = Mk.at[:, SRTSO4].set(Nk * jnp.sqrt(xk[:-1] * xk[1:]))
+        boxvol = 1e6
+        # at 278 K the rate is large for 1e12 molec/cm3 (gas-limited clamp) and
+        # small for 1e3 (unclamped)
+        molec = 1e12 if gas_limited else 1e3
+        Gc = jnp.zeros(N_GAS_SPECIES).at[SRTSO4].set(
+            molec * boxvol * 98.0 / 1000.0 / AVOGADRO)
+        Nk2, Mk2, _ = nucleation_step(
+            Nk, Mk, Gc, xk, jnp.float64(278.0), jnp.float64(101325.0),
+            jnp.float64(boxvol), jnp.float64(60.0),
+            jnp.float64(1e9), jnp.float64(1e9), jnp.float64(3.0),
+            enable_organic=1.0, enable_inorganic=1.0, params=p,
+            molar_so4_transfer=molar)
+        dN = float(Nk2[0] - Nk[0])
+        dM = float(jnp.sum(Mk2[0, :SRTORGLAST + 1]) - jnp.sum(Mk[0, :SRTORGLAST + 1]))
+        assert dN > 0.0
+        if gas_limited and not molar:
+            # legacy clamp: dN = (96/98 * gas) / mnuc (not scaled by the SO4 share)
+            gas = float(Gc[SRTSO4])
+            np.testing.assert_allclose(dN * mnuc, gas * 96.0 / 98.0, rtol=1e-6)
+        else:
+            np.testing.assert_allclose(dM / dN, mnuc, rtol=1e-6)

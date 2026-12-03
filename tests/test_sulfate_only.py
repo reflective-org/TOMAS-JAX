@@ -131,3 +131,26 @@ def test_reduced_layout_rejects_unsupported_kwargs_under_jit():
 
         # the rule: org_frac == 0 is accepted, with and without jit
         st(*args, nucl_params=NUC0)
+
+
+def test_reduced_layout_checks_nuc_org_mass_frac():
+    """nuc_org_mass_frac overrides nucl_params.org_frac, so it is what is checked."""
+    import os
+    import pytest
+    if os.environ.get("TOMAS_SPECIES", "default") != "sulfate":
+        pytest.skip("reduced layout only")
+    import jax.numpy as jnp
+    from tomas_jax.solvers.condensation import make_step
+    from tomas_jax.physics.nucleation import DEFAULT_NUCLEATION_PARAMS as D
+    NUC0 = D._replace(org_frac=0.0)
+    for jit in (True, False):
+        st = make_step(['so2_chemistry', 'nucleation', 'coagulation',
+                        'condensation'], coag_solver='heun_adaptive', jit=jit)
+        args = (jnp.ones(40), jnp.ones((40, 3)), jnp.ones(3), jnp.ones(41),
+                270., 1e5, 1e9, .5, 1., 10.)
+        # nonzero share is rejected even when nucl_params.org_frac == 0
+        with pytest.raises(ValueError, match="nuc_org_mass_frac"):
+            st(*args, nucl_params=NUC0, nuc_org_mass_frac=0.1)
+        # explicit 0 is accepted, with or without nucl_params
+        st(*args, nucl_params=NUC0, nuc_org_mass_frac=0.0)
+        st(*args, nuc_org_mass_frac=0.0)
