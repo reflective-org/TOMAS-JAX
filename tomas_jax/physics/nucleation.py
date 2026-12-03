@@ -8,11 +8,14 @@ Ports of Fortran subroutines from TRACER_SOM-TOMAS:
 All functions are pure-JAX and JIT-compilable.
 """
 import warnings
+from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ..core.config import (
-    SRTSO4, SRTORGLAST, ICOMP,
+    SRTSO4, SRTORGLAST, ICOMP, HAS_ORG,
     AVOGADRO, PI, MW_H2SO4, MW_SO4,
 )
 
@@ -58,25 +61,18 @@ NUC_ORG_MASS_FRAC_DEFAULT = 0.1
 
 
 def _apply_nucleation(Nk, Mk, Gc, fn, boxvol, dt, nuc_org_mass_frac,
-                      molar_so4_transfer=False):
+                      molar_so4_transfer=False, mnuc=_MNUC):
     """Add nucleated clusters (rate ``fn`` [cm^-3 s^-1]) to bin 0 and debit gas H2SO4.
 
-    Shared by ``nucleation_step`` and ``zhao2024_nucleation_step``.
+    Shared by ``nucleation_step`` and ``zhao2024_nucleation_step``. ``mnuc`` is the
+    cluster mass [kg] (``_MNUC`` unless ricco_dunne ``params`` change it).
 
-    ``molar_so4_transfer`` (Python bool, static) picks the sulfur bookkeeping:
-
-    False (default, Fortran nucleation_driver.f): unclamped, the gas loses
-        exactly the kg added to Mk[0, SRTSO4] (kg-for-kg). Gas-limited
-        (clamped): all of Gc[SRTSO4] is consumed, Gc * 96/98 is added as SO4,
-        dN = that / _MNUC and the organic part is dN * f * _MNUC (so the
-        cluster mass there is (1 + f) * _MNUC, not _MNUC).
-    True (mass-consistent convention: Mk[:, SRTSO4] holds SO4, MW 96; gas
-        Gc[SRTSO4] holds H2SO4, MW 98; moles of S conserved): the particle
-        gain is the same dM_so4 = (1 - f) * fn * _MNUC * boxvol * dt and dN
-        is unchanged, but the gas loses dM_so4 * 98/96. Gas-limited: all of
-        Gc[SRTSO4] is consumed, Gc * 96/98 is added as SO4 and dN, organic
-        mass follow the unclamped cluster composition, i.e.
-        dN = Gc * 96/98 / ((1 - f) * _MNUC), dM_org = dN * f * _MNUC.
+    NOTE (org fraction): ricco_dunne reads the fraction from
+    ``nucl_params.org_frac`` (make_step folds an explicit nuc_org_mass_frac
+    into it). The zhao2024 path does NOT read nucl_params: it hard-codes the
+    0.9 SO4 / 0.1 organic split (NUC_ORG_MASS_FRAC_DEFAULT) unless
+    nuc_org_mass_frac is passed to ``zhao2024_nucleation_step`` directly
+    (make_step passes it through, and to choose_gas_substep).
     """
     # Number of new particles
     dN = fn * boxvol * dt
@@ -129,31 +125,142 @@ def _apply_nucleation(Nk, Mk, Gc, fn, boxvol, dt, nuc_org_mass_frac,
     has_nuc = fn > 0.0
 
     Nk_new = Nk.at[0].add(jnp.where(has_nuc, dN_final, 0.0))
-    Mk_new = Mk.at[0, SRTSO4].add(jnp.where(has_nuc, dM_so4_final, 0.0))
-    Mk_new = Mk_new.at[0, SRTORGLAST].add(jnp.where(has_nuc, dM_org_final, 0.0))
+    if HAS_ORG:
+        Mk_new = Mk.at[0, SRTSO4].add(jnp.where(has_nuc, dM_so4_final, 0.0))
+        Mk_new = Mk_new.at[0, SRTORGLAST].add(jnp.where(has_nuc, dM_org_final, 0.0))
+    else:
+        # No organic slot (reduced species layout): fold the organic share
+        # into SO4 (dry mass counts organics as sulfate). Gas depletion stays
+        # dM_so4 only, as in the default layout, where the organic share is
+        # also added to Mk without a Gc loss.
+        Mk_new = Mk.at[0, SRTSO4].add(
+            jnp.where(has_nuc, dM_so4_final + dM_org_final, 0.0))
     Gc_new = Gc.at[SRTSO4].add(-jnp.where(has_nuc, gas_depleted_final, 0.0))
 
     return Nk_new, Mk_new, Gc_new
 
 
-def ricco_nucleation_rate(temp, h2so4, org):
+class NucleationParams(NamedTuple):
+    """Fit coefficients for the ricco_dunne scheme, as a differentiable pytree.
+
+    Pass to the rate/step functions (or make_step's ``nucl_params`` kwarg) to
+    perturb coefficients or take jax.jacfwd w.r.t. them. Defaults reproduce
+    the module constants bit-for-bit. See docs/nucleation_sensitivity.md.
+    """
+    # Dunne 2016, Table S1
+    p_bn: float = _PBN; u_bn: float = _UBN; v_bn: float = _VBN; w_bn: float = _WBN
+    p_tn: float = _PTN; u_tn: float = _UTN; v_tn: float = _VTN; w_tn: float = _WTN
+    p_an: float = _PAN; a_n: float = _AN
+    p_bi: float = _PBI; u_bi: float = _UBI; v_bi: float = _VBI; w_bi: float = _WBI
+    p_ti: float = _PTI; u_ti: float = _UTI; v_ti: float = _VTI; w_ti: float = _WTI
+    p_ai: float = _PAI; a_i: float = _AI
+    # Riccobono 2014 / Yu 2017
+    k_m: float = _KM
+    delta_h: float = _DELTA_H
+    # Nucleated cluster
+    r_nuc_nm: float = _RNUC_NM
+    rho_nuc: float = _RHO_NUC
+    org_frac: float = 0.1   # organic mass fraction; SO4 fraction = 1 - org_frac
+
+
+DEFAULT_NUCLEATION_PARAMS = NucleationParams()
+
+# Dunne 2016 rate-constant temperature forms (static choice):
+#   'double_exp' (Table S1, baseline): ln k = u - exp(v * (T/1000 - w))
+#   'single_exp' (Table S2, cross-check fit, R^2 0.83): ln k = u - v * T/1000
+# Dunne SM Sect. 19 treats the difference between the two as the measure of
+# uncertainty in the temperature dependence, especially for ion-induced
+# nucleation at low temperature.
+DUNNE_FORMS = ('double_exp', 'single_exp')
+
+# Dunne et al. (2016) SM Table S2. Riccobono and cluster fields keep their
+# defaults; w_* are unused by the single-exponential form.
+DUNNE_TABLE_S2_PARAMS = NucleationParams(
+    p_bn=3.62, u_bn=46.3, v_bn=245.0, w_bn=0.0,
+    p_tn=2.82, u_tn=41.2, v_tn=252.0, w_tn=0.0,
+    p_an=6.76, a_n=1.3e-4,
+    p_bi=2.73, u_bi=24.1, v_bi=166.0, w_bi=0.0,
+    p_ti=2.86, u_ti=18.3, v_ti=208.0, w_ti=0.0,
+    p_ai=5.0, a_i=5.0e-7,
+)
+
+
+_S1_UV = {
+    'bn': (_UBN, _VBN), 'tn': (_UTN, _VTN),
+    'bi': (_UBI, _VBI), 'ti': (_UTI, _VTI),
+}
+
+
+def default_nucleation_params(dunne_form='double_exp'):
+    """Published coefficients for a Dunne form: Table S1 or Table S2.
+
+    ``params=None`` means this everywhere, so 'single_exp' never runs on
+    the Table S1 coefficients (u_bn = 9.7, v_bn = 12.6 give ln k ~ 7 in the
+    single-exponential formula, orders of magnitude off).
+    """
+    if dunne_form == 'double_exp':
+        return DEFAULT_NUCLEATION_PARAMS
+    if dunne_form == 'single_exp':
+        return DUNNE_TABLE_S2_PARAMS
+    raise ValueError(f"Unknown dunne_form '{dunne_form}'. Valid: {DUNNE_FORMS}")
+
+
+def check_dunne_params(params, dunne_form):
+    """Raise if 'single_exp' is given Table S1 (u, v) coefficients.
+
+    Compares the four Dunne (u, v) pairs with Table S1; a match means the
+    double-exponential coefficients went into the single-exponential
+    formula. Other fields (cluster, Riccobono) may be anything, so
+    ``DUNNE_TABLE_S2_PARAMS._replace(rho_nuc=...)`` passes. Skipped for
+    traced values (inside jit/grad/vmap), where it cannot look at them.
+    """
+    if params is None or dunne_form != 'single_exp':
+        return
+    for mech, (u_s1, v_s1) in _S1_UV.items():
+        u, v = getattr(params, 'u_' + mech), getattr(params, 'v_' + mech)
+        if isinstance(u, jax.core.Tracer) or isinstance(v, jax.core.Tracer):
+            continue
+        if np.any((np.asarray(u) == u_s1) & (np.asarray(v) == v_s1)):
+            raise ValueError(
+                f"dunne_form='single_exp' got the Table S1 (double_exp) "
+                f"coefficients u_{mech}={u_s1}, v_{mech}={v_s1}. Use "
+                f"DUNNE_TABLE_S2_PARAMS (or params=None) with 'single_exp'.")
+
+
+def _dunne_lnk(u, v, w, t1000, dunne_form):
+    if dunne_form == 'double_exp':
+        return u - jnp.exp(v * (t1000 - w))
+    if dunne_form == 'single_exp':
+        return u - v * t1000
+    raise ValueError(f"Unknown dunne_form '{dunne_form}'. Valid: {DUNNE_FORMS}")
+
+
+def _cluster_mass(params):
+    """Nucleated cluster mass [kg] (equals _MNUC at default params)."""
+    return (4.0 / 3.0) * PI * (params.r_nuc_nm * 1e-9)**3 * params.rho_nuc
+
+
+def ricco_nucleation_rate(temp, h2so4, org, params=None):
     """Riccobono 2014 organic nucleation + Yu 2017 T-correction.
 
     Args:
         temp: Temperature [K] (scalar)
         h2so4: Gas-phase H2SO4 [molec/cm3] (scalar)
         org: Gas-phase oxidized organics [molec/cm3] (scalar)
+        params: NucleationParams (None = defaults)
 
     Returns:
         fn: Nucleation rate [cm^-3 s^-1]
     """
-    Jnotemp = _KM * h2so4**2 * org
-    ft = jnp.exp(_DELTA_H / _KB_NUC * (1.0 / temp - 1.0 / _T0))
+    p = DEFAULT_NUCLEATION_PARAMS if params is None else params
+    Jnotemp = p.k_m * h2so4**2 * org
+    ft = jnp.exp(p.delta_h / _KB_NUC * (1.0 / temp - 1.0 / _T0))
     fn = Jnotemp * ft
     return fn
 
 
-def dunne_nucleation_rate(temp, fion, h2so4, nh3, Mair):
+def dunne_nucleation_rate(temp, fion, h2so4, nh3, Mair, params=None,
+                          dunne_form='double_exp'):
     """Dunne 2016 inorganic nucleation (4 mechanisms).
 
     Args:
@@ -162,42 +269,56 @@ def dunne_nucleation_rate(temp, fion, h2so4, nh3, Mair):
         h2so4: Gas-phase H2SO4 [molec/cm3] (scalar)
         nh3: Gas-phase NH3 [molec/cm3] (scalar)
         Mair: Air number density [molec/cm3] (scalar)
+        params: NucleationParams (None = default_nucleation_params(
+            dunne_form): Table S1, or Table S2 for 'single_exp')
+        dunne_form: 'double_exp' (Table S1, default) or 'single_exp'
+            (Table S2). Static. 'single_exp' with Table S1 (u, v)
+            coefficients raises (check_dunne_params, concrete params only).
 
     Returns:
         (fn_total, Jbn, Jtn, Jbi, Jti) all [cm^-3 s^-1]
     """
+    check_dunne_params(params, dunne_form)
+    p = default_nucleation_params(dunne_form) if params is None else params
+
     # Scale to Dunne units (1e6 molec/cm3)
     cna = h2so4 * 1e-6
     nh3_s = nh3 * 1e-6
 
-    # Ion concentration from steady-state recombination
+    # Ion concentration from steady-state recombination.
+    # Double-where keeps the sqrt tangent finite at fion = 0.
     alpha_ion = (6e-8 * jnp.sqrt(300.0 / temp)
                  + 6e-26 * Mair * (300.0 / temp)**4)
-    ionc = jnp.sqrt(fion / alpha_ion)
+    ion_ratio = fion / alpha_ion
+    ionc = jnp.where(ion_ratio > 0.0,
+                     jnp.sqrt(jnp.where(ion_ratio > 0.0, ion_ratio, 1.0)), 0.0)
 
     # Rate constants (complex T-dependence)
     t1000 = temp / 1000.0
-    kbn = jnp.exp(_UBN - jnp.exp(_VBN * (t1000 - _WBN)))
-    ktn = jnp.exp(_UTN - jnp.exp(_VTN * (t1000 - _WTN)))
-    kbi = jnp.exp(_UBI - jnp.exp(_VBI * (t1000 - _WBI)))
-    kti = jnp.exp(_UTI - jnp.exp(_VTI * (t1000 - _WTI)))
+    kbn = jnp.exp(_dunne_lnk(p.u_bn, p.v_bn, p.w_bn, t1000, dunne_form))
+    ktn = jnp.exp(_dunne_lnk(p.u_tn, p.v_tn, p.w_tn, t1000, dunne_form))
+    kbi = jnp.exp(_dunne_lnk(p.u_bi, p.v_bi, p.w_bi, t1000, dunne_form))
+    kti = jnp.exp(_dunne_lnk(p.u_ti, p.v_ti, p.w_ti, t1000, dunne_form))
 
-    # Ternary f-values (with nh3 threshold)
+    # Ternary f-values (with nh3 threshold). nh3_safe keeps the untaken
+    # branch finite at nh3 = 0 (avoids 1/0 and NaN tangents).
+    has_nh3 = nh3_s > 1e-10
+    nh3_safe = jnp.where(has_nh3, nh3_s, 1.0)
     ffn = jnp.where(
-        nh3_s > 1e-10,
-        nh3_s * cna**_PTN / (_AN + cna**_PTN / nh3_s**_PAN),
+        has_nh3,
+        nh3_safe * cna**p.p_tn / (p.a_n + cna**p.p_tn / nh3_safe**p.p_an),
         0.0,
     )
     ffi = jnp.where(
-        nh3_s > 1e-10,
-        nh3_s * cna**_PTI / (_AI + cna**_PTI / nh3_s**_PAI),
+        has_nh3,
+        nh3_safe * cna**p.p_ti / (p.a_i + cna**p.p_ti / nh3_safe**p.p_ai),
         0.0,
     )
 
     # Four nucleation mechanisms
-    Jbn = kbn * cna**_PBN
+    Jbn = kbn * cna**p.p_bn
     Jtn = ktn * ffn
-    Jbi = kbi * ionc * cna**_PBI
+    Jbi = kbi * ionc * cna**p.p_bi
     Jti = kti * ionc * ffi
 
     fn_total = Jbn + Jtn + Jbi + Jti
@@ -608,17 +729,21 @@ def zhao2024_nucleation_step(
 def ricco_dunne_nucleation_rate(
                               Gc, temp, pres, boxvol,
                               org_conc, nh3_conc, fion,
-                              enable_organic=1.0, enable_inorganic=1.0, fn_scale=1.0):
+                              enable_organic=1.0, enable_inorganic=1.0, fn_scale=1.0,
+                              params=None, dunne_form='double_exp'):
     """Riccobono 2014 + Dunne 2016 total nucleation rate [cm^-3 s^-1].
 
     Pure rate calculation, no state mutation. Used by adaptive sub-stepping
-    and by the API diagnostic snapshots.
+    and by the API diagnostic snapshots. ``params``: NucleationParams
+    (None = default_nucleation_params(dunne_form)); ``dunne_form``: see
+    dunne_nucleation_rate.
     """
     h2so4 = Gc[SRTSO4] / boxvol * 1000.0 / 98.0 * AVOGADRO
     Mair = 2.69e19 * 273.15 / temp * pres / 101325.0
 
-    fn_org = ricco_nucleation_rate(temp, h2so4, org_conc)
-    fn_inorg, _, _, _, _ = dunne_nucleation_rate(temp, fion, h2so4, nh3_conc, Mair)
+    fn_org = ricco_nucleation_rate(temp, h2so4, org_conc, params)
+    fn_inorg, _, _, _, _ = dunne_nucleation_rate(
+        temp, fion, h2so4, nh3_conc, Mair, params, dunne_form)
 
     return (fn_org * enable_organic + fn_inorg * enable_inorganic) * fn_scale
 
@@ -662,8 +787,9 @@ def compute_nucleation_substeps(fn, boxvol, dt, N_total,
 def nucleation_step(
     Nk, Mk, Gc, xk, temp, pres, boxvol, dt,
     org_conc, nh3_conc, fion,
-    enable_organic=1.0, enable_inorganic=1.0, fn_scale=1.0,
-    nuc_org_mass_frac=NUC_ORG_MASS_FRAC_DEFAULT,
+    enable_organic=1.0, enable_inorganic=1.0, fn_scale=1.0, params=None,
+    dunne_form='double_exp',
+    nuc_org_mass_frac=None,
     molar_so4_transfer=False,
 ):
     """Apply nucleation to aerosol state (JIT-compilable).
@@ -683,30 +809,33 @@ def nucleation_step(
         enable_organic: 1.0 to enable Riccobono, 0.0 to disable
         enable_inorganic: 1.0 to enable Dunne, 0.0 to disable
         fn_scale: Multiplicative scaling factor for total nucleation rate
-        nuc_org_mass_frac: Fraction of the nucleated cluster mass placed in
-            the organic slot SRTORGLAST (default 0.1); the remaining
+        nuc_org_mass_frac: None (default) uses params.org_frac (0.1 by default).
+            An explicit value overrides params.org_frac. Fraction of the nucleated
+            cluster mass placed in the organic slot SRTORGLAST; the remaining
             (1 - nuc_org_mass_frac) goes to SRTSO4 and is the only part
             debited from gas H2SO4. 0.0 puts all of it in SRTSO4. May be a
             traced JAX scalar.
+        params: NucleationParams (None = default_nucleation_params(dunne_form))
+        dunne_form: Dunne temperature form, see dunne_nucleation_rate (static)
         molar_so4_transfer: Python bool (static), default False.
 
     Mass accounting, molar_so4_transfer=False (default): unclamped,
     Gc[SRTSO4] loses exactly the kg added to Mk[0, SRTSO4] (kg-for-kg, as in
     the Fortran and in condensation). When gas limits nucleation, all of
-    Gc[SRTSO4] is consumed and Gc * 96/98 is added as SO4 (moles of S
-    conserved, kg not).
-
-    molar_so4_transfer=True (mass-consistent: Mk[:, SRTSO4] is SO4 mass,
-    Gc[SRTSO4] is H2SO4 mass): the particle gain and dN are as above, the
-    gas debit is the SO4 gain * 98/96, so moles of S are conserved on both
-    paths; the clamped dN keeps the cluster composition (see
-    ``_apply_nucleation``).
-
-    The organic mass is not taken from any tracked gas.
+    Gc[SRTSO4] is consumed and Gc * 96/98 is added as SO4. True conserves
+    moles of S (see ``_apply_nucleation``).
 
     Returns:
         (Nk_new, Mk_new, Gc_new)
     """
+    check_dunne_params(params, dunne_form)
+    p = default_nucleation_params(dunne_form) if params is None else params
+    mnuc = _cluster_mass(p)
+    # Single source of truth: an explicit nuc_org_mass_frac overrides
+    # params.org_frac (make_step folds it into nucl_params.org_frac before
+    # calling here and before choose_gas_substep).
+    org_frac = p.org_frac if nuc_org_mass_frac is None else nuc_org_mass_frac
+
     # Convert gas-phase H2SO4: kg/grid_cell -> molec/cm3
     h2so4 = Gc[SRTSO4] / boxvol * 1000.0 / 98.0 * AVOGADRO
 
@@ -714,15 +843,15 @@ def nucleation_step(
     Mair = 2.69e19 * 273.15 / temp * pres / 101325.0
 
     # Organic nucleation (Riccobono 2014)
-    fn_org = ricco_nucleation_rate(temp, h2so4, org_conc)
+    fn_org = ricco_nucleation_rate(temp, h2so4, org_conc, p)
 
     # Inorganic nucleation (Dunne 2016)
     fn_inorg, _, _, _, _ = dunne_nucleation_rate(
-        temp, fion, h2so4, nh3_conc, Mair
+        temp, fion, h2so4, nh3_conc, Mair, p, dunne_form
     )
 
     # Total rate with enable masks and scaling
     fn = (fn_org * enable_organic + fn_inorg * enable_inorganic) * fn_scale
 
-    return _apply_nucleation(Nk, Mk, Gc, fn, boxvol, dt, nuc_org_mass_frac,
-                             molar_so4_transfer)
+    return _apply_nucleation(Nk, Mk, Gc, fn, boxvol, dt, org_frac,
+                             molar_so4_transfer, mnuc=mnuc)

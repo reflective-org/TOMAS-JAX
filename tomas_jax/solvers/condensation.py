@@ -68,7 +68,8 @@ from typing import Tuple
 from functools import partial
 
 from ..core.config import (
-    SRTSO4, SRTSO2, SRTNH4, SRTH2O, ICOMP_NODIAG,
+    SRTSO4, SRTSO2, SRTNH4, SRTH2O, ICOMP_NODIAG, HAS_ORG, ICOMP,
+    N_GAS_SPECIES, SPECIES_LAYOUT,
     MW_H2SO4, MW_SO4, SV_H2SO4, CS_EPS,
 )
 from ..physics.so2_chemistry import (
@@ -78,7 +79,9 @@ from ..physics.so2_chemistry import (
 from ..physics.dilution import dilution_step
 from ..physics.nucleation import (
     nucleation_step, ricco_dunne_nucleation_rate, compute_nucleation_substeps,
-    zhao2024_nucleation_step, ZHAO2024_ALL_ENABLED, NUC_ORG_MASS_FRAC_DEFAULT,
+    zhao2024_nucleation_step, zhao2024_nucleation_rate, ZHAO2024_ALL_ENABLED,
+    DUNNE_FORMS, check_dunne_params, NUC_ORG_MASS_FRAC_DEFAULT,
+    default_nucleation_params,
 )
 from ..physics.condensation_sink import calc_condensation_sink
 from ..physics.ezcond import ezcond
@@ -90,6 +93,9 @@ from ..physics.water_equilibrium import (
 )
 from ..core.mnfix_jax import mnfix_jax
 from ..solvers.diffrax import coag_euler_step
+from ..solvers.euler import euler_step, heun_step, check_coag_kernel_scale
+from ..solvers.gas_substep import choose_gas_substep
+from ..core.bounded_loop import loop_fori, bounded_while
 
 # Valid kwargs for make_step() step function — used for typo detection
 _VALID_MAKE_STEP_KWARGS = {
@@ -98,7 +104,7 @@ _VALID_MAKE_STEP_KWARGS = {
     # nucleation (common)
     'org_conc', 'nh3_conc', 'fion', 'fn_scale', 'nuc_org_mass_frac',
     # nucleation (ricco_dunne)
-    'enable_organic', 'enable_inorganic',
+    'enable_organic', 'enable_inorganic', 'nucl_params',
     # nucleation (zhao2024)
     'hno3', 'ulvoc', 'dma', 'hio3', 'enable_masks',
     # coagulation
@@ -106,6 +112,9 @@ _VALID_MAKE_STEP_KWARGS = {
     # dilution
     'kdil', 'Nk_bg', 'Mk_bg', 'Gc_bg',
 }
+
+# Processes that compete for H2SO4 (sub-stepped by gas_substep='adaptive')
+_GAS_PROCESSES = {'so2_chemistry', 'nucleation', 'condensation'}
 
 # Canonical physical process ordering
 _CANONICAL_PROCESS_ORDER = [
@@ -242,7 +251,8 @@ def condensation_step(
     # =========================================================
     Gc_jax = jnp.array(Gc_np)
     Mk_jax = jnp.array(Mk_np)
-    Gc_jax, Mk_jax = eznh3eqm(Gc_jax, Mk_jax)
+    if HAS_ORG:  # NH3 unsupported in the reduced layout
+        Gc_jax, Mk_jax = eznh3eqm(Gc_jax, Mk_jax)
     Gc_np = np.array(Gc_jax)
     Mk_np = np.array(Mk_jax)
 
@@ -270,7 +280,9 @@ def condensation_step(
 
 def _condensation_step_core(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
                             ezcond_fn, water_scheme=WATER_SCHEME_BISULFATE,
-                            molar_so4_transfer=False):
+                            molar_so4_transfer=False,
+                            sparse_density=None, bounded=False,
+                            mnfix_trim=False):
     """Core condensation: MNFIX -> CS -> gas depletion -> ezcond_fn -> NH3 -> water -> MNFIX.
 
     This is the single implementation that both PPM and TFL JIT paths share.
@@ -283,14 +295,19 @@ def _condensation_step_core(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
     to bin 0; the gas debit is the same either way, so moles of S are
     conserved. In the dump path the added number is the added particle mass
     over the bin-0 geometric-mean mass in both modes.
+    sparse_density: low-occupancy bin density for the condensation sink
+    (see calc_wet_diameters); None = Fortran defaults.
+    bounded: static; bounded ezcond loops (reverse-mode AD).
+    mnfix_trim: static; mnfix_jax(trim=...) for the MNFIX calls here (TFL's
+    own MNFIX calls take it through ezcond_fn, see make_step).
     """
     # 0. MNFIX input
-    Nk, Mk = mnfix_jax(Nk, Mk, xk, ICOMP_NODIAG)
+    Nk, Mk = mnfix_jax(Nk, Mk, xk, ICOMP_NODIAG, trim=mnfix_trim)
 
     # 1. Condensation sink
     CS, sinkfrac = calc_condensation_sink(
         Nk, Mk, temp, pres, boxvol,
-        MW_H2SO4, SV_H2SO4, alpha, xk=xk
+        MW_H2SO4, SV_H2SO4, alpha, xk=xk, sparse_density=sparse_density
     )
 
     # 2. H2SO4 condensation
@@ -319,7 +336,8 @@ def _condensation_step_core(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
     # Condense via ezcond_fn (PPM or TFL)
     Nk_cond, Mk_cond = ezcond_fn(
         Nk, Mk, mpart_so4, SRTSO4,
-        xk, temp, pres, boxvol, alpha
+        xk, temp, pres, boxvol, alpha, sparse_density=sparse_density,
+        bounded=bounded,
     )
 
     # Select: dump path vs condensation path vs no-op
@@ -331,13 +349,14 @@ def _condensation_step_core(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
     Gc = jnp.where(should_dump, Gc_dump, Gc_new)
 
     # 3. NH3 equilibrium
-    Gc, Mk = eznh3eqm(Gc, Mk)
+    if HAS_ORG:  # NH3 unsupported in the reduced layout
+        Gc, Mk = eznh3eqm(Gc, Mk)
 
     # 4. Water equilibrium
     Mk = equilibrate_water(Mk, rh, temp, water_scheme)
 
     # 5. MNFIX cleanup
-    Nk, Mk = mnfix_jax(Nk, Mk, xk, ICOMP_NODIAG)
+    Nk, Mk = mnfix_jax(Nk, Mk, xk, ICOMP_NODIAG, trim=mnfix_trim)
 
     return Nk, Mk, Gc
 
@@ -881,15 +900,66 @@ def run_full_scan(
     return Nk_f, Mk_f, Gc_f, history
 
 
+class GasSubstepCapWarning(RuntimeWarning):
+    """make_step(gas_substep='adaptive'): gas_max_substeps bound."""
+
+
+def _warn_gas_cap(hit_cap, dt_capped, knuc_dt_max, dt, cap):
+    hit_cap = np.asarray(hit_cap)
+    if not np.any(hit_cap):
+        return
+    dt_capped = np.asarray(dt_capped)[hit_cap]
+    knuc = np.asarray(knuc_dt_max)[hit_cap]
+    dt = np.broadcast_to(np.asarray(dt), hit_cap.shape)[hit_cap]
+    warnings.warn(
+        f"gas_max_substeps={int(cap)} bound in {hit_cap.sum()} step(s): the "
+        f"last sub-step covered {dt_capped.max():.4g} s of a "
+        f"{dt.max():.4g} s outer step (k_nuc*dt up to {knuc.max():.3g}; "
+        f"> 1 means the nucleation clamp fired). The result may be NaN or "
+        f"wrong. The sub-steps needed scale with the outer dt: raise "
+        f"gas_max_substeps or shorten dt (docs/gas_substep.md).",
+        GasSubstepCapWarning, stacklevel=2)
+
+
+class CoagSubstepCapWarning(RuntimeWarning):
+    """make_step(coag_solver='euler_adaptive'): coag_max_substeps bound."""
+
+
+def _warn_coag_cap(coag_dt_left, dt, cap, ad_mode):
+    left = np.asarray(coag_dt_left)
+    hit = left > 0.0
+    if not np.any(hit):
+        return
+    dt = np.broadcast_to(np.asarray(dt), left.shape)[hit]
+    warnings.warn(
+        f"coag_max_substeps={int(cap)} bound in {hit.sum()} step(s) "
+        f"(ad_mode='{ad_mode}'): euler_adaptive coagulation stopped "
+        f"{left[hit].max():.4g} s short of a {dt.max():.4g} s step and "
+        f"dropped the rest, so coagulation is truncated and N is too high. "
+        f"Raise coag_max_substeps (default 1024 in reverse mode, 10000 in "
+        f"forward) or shorten dt (docs/gas_substep.md).",
+        CoagSubstepCapWarning, stacklevel=2)
+
+
 # =========================================================================
 # Layer 4: make_step() — public composable API
 # =========================================================================
 
 def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
+              dunne_form='double_exp',
               n_coag_substeps=10,
               max_nucleation_frac=0.5, max_nuc_substeps=20,
               water_scheme=WATER_SCHEME_BISULFATE, water_every_process=False,
-              molar_so4_transfer=False, jit=True):
+              molar_so4_transfer=False,
+              sparse_density=None, coag_solver='euler_fixed',
+              coag_max_substeps=None, gas_substep=None,
+              gas_substep_frac=0.1, gas_max_substeps=16384, gas_min_dt=1e-3,
+              coag_interval_frac=0.01, return_substep_info=False,
+              split_chemistry=False,
+              coag_n_floor=None, coag_heun_rtol=3e-3, coag_heun_atol=1e-6,
+              ad_mode='forward', ppm_max_substeps=64, ppm_tangent='exact',
+              mnfix_trim=None, jit=True, cap_warnings=True,
+              process_diag=False):
     """Build a step function from an ordered list of process names.
 
     The returned function has signature:
@@ -909,7 +979,35 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
         nucl_scheme: 'ricco_dunne' (Riccobono 2014 + Dunne 2016) or
             'zhao2024' (11-mechanism Zhao et al. 2024). For zhao2024,
             pass extra kwargs: hno3, ulvoc, dma, hio3, enable_masks.
+        dunne_form: ricco_dunne only. 'double_exp' (Dunne Table S1,
+            default) or 'single_exp' (Table S2 cross-check fit; with
+            nucl_params=None it uses DUNNE_TABLE_S2_PARAMS, and Table S1
+            (u, v) coefficients in nucl_params raise). Also used for the
+            sub-step rate estimate. With zhao2024 anything but the default
+            raises, as does passing nucl_params to the step function.
         n_coag_substeps: Number of forward-Euler substeps for coagulation
+            (coag_solver='euler_fixed' only)
+        coag_solver: 'euler_fixed' (default, coag_euler_step: n_coag_substeps
+            equal sub-steps, kernel frozen over the step) or 'euler_adaptive'
+            (solvers/euler.euler_step, Fortran multicoag.f: sub-step
+            dt <= min(0.25 N/|dN/dt|, 10 M/|dM/dt|), kernel recomputed every
+            sub-step, MNFIX after each). The fixed scheme goes unstable when
+            K*N*dt/n_coag_substeps >~ 1 (e.g. ~3e9 cm-3 of 2 nm particles at
+            dt = 60 s); the adaptive one stays stable but its cost scales
+            with the number of sub-steps. Adaptive is a while_loop: forward-
+            mode differentiable only, and gradients do not see its sub-step
+            count.
+        coag_max_substeps: Sub-step cap for 'euler_adaptive' (None:
+            10000, or 1024 with ad_mode='reverse'). Hitting it truncates
+            the coagulation step silently.
+        coag_solver='heun_adaptive': error-controlled Heun (solvers/euler.heun_step,
+            not Fortran; second order, absolute error against total N so near-empty
+            bins cannot collapse the step). coag_heun_rtol / coag_heun_atol (x sum N)
+            set the tolerance; coag_max_substeps bounds iterations (cap warning as
+            euler_adaptive). Opt-in; docs/gas_substep.md.
+        coag_n_floor: 'euler_adaptive' only, opt-in (None = Fortran): bins
+            with N <= coag_n_floor [#/cell] are left out of the number
+            sub-step limit (see euler.euler_step n_floor).
         max_nucleation_frac: Max dN/N_total per nucleation substep (0.5 = 50%)
         max_nuc_substeps: Hard cap on nucleation substeps
         water_scheme: Aerosol water uptake, WATER_SCHEME_BISULFATE (default,
@@ -927,11 +1025,114 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
             dM_SO4 * 98/96 for the same particle gain and dN; condensation
             adds the condensed gas mass * 96/98 to the particles for the
             same gas debit.
+        sparse_density: Density [kg/m3] for low-occupancy bins, used in the
+            coagulation kernel and the condensation sink. None (default)
+            keeps the Fortran values: 1000 for bins with < 1e-15 kg/cell
+            (aerodens.f) and 1500 for bins with <= 1e10 #/cell
+            (getCondSink.f). Both thresholds are per grid cell, so they
+            depend on box size: at boxvol = 1e6 cm3 the second is 1e4 cm-3
+            per bin and covers nearly every bin, tropospheric or
+            stratospheric. To replace the fallbacks, pass the grid density,
+            1770 (sensitivities/dunne_nuc/common.SPARSE_DENSITY). See
+            docs/stratosphere_setup.md.
+        gas_substep: None (default, every process on dt) or 'adaptive':
+            so2_chemistry, nucleation and condensation are sub-stepped in a
+            while_loop until dt is covered, and the other processes
+            (coagulation, dilution) then run once on dt, after them. Each
+            sub-step is the largest dt_rem/2^k with
+            (CS + n_eff*k_nuc)*dt_sub <= gas_substep_frac, from the H2SO4
+            budget at its start (solvers/gas_substep.py,
+            docs/gas_substep.md). Forward-mode differentiable only;
+            gradients do not see the sub-step choice.
+        gas_substep_frac: The criterion's f (default 0.1). k_nuc*dt_sub <= f
+            keeps the nucleation gas clamp from firing.
+        gas_max_substeps: Sub-step cap per outer step; the last one covers
+            the rest of dt. The count needed grows with dt (217 K / 100 ppmv:
+            ~4,500 per 60 s, ~41,000 per 600 s). A binding cap gives NaN or a
+            wrong answer and emits GasSubstepCapWarning; raise the cap or
+            shorten dt.
+        gas_min_dt: Smallest sub-step [s]; taken when no larger one passes.
+        return_substep_info: With gas_substep='adaptive', the step function
+            returns (Nk, Mk, Gc, info), info = dict(n_sub, dt_min,
+            hit_cap: the cap forced a longer sub-step than the criterion's,
+            dt_capped: length of that forced sub-step [s] (0 if none),
+            n_floor: sub-steps at gas_min_dt that failed the criterion,
+            knuc_dt_max: largest k_nuc*dt_sub over the sub-steps taken,
+            including a forced one; > 1 means the clamp fired).
+        split_chemistry: gas_substep=None only (the adaptive path always
+            splits; True with gas_substep='adaptive' raises). False (default): so2_chemistry runs on the whole dt
+            before nucleation, which then sees H2SO4 at the top of the step's
+            sawtooth, about C*(1 + CS*dt/2), and J ~ C^n is high by about
+            n*CS*dt/2 (first order in dt). True: half of dt's chemistry before
+            nucleation and half after, as in the adaptive path; the bias is
+            O((CS*dt)^2). Needs so2_chemistry before nucleation in processes.
+        ad_mode: 'forward' (default) or 'reverse'. Every loop with a traced
+            trip count (MNFIX phase 3, PPM CFL sub-steps, nucleation
+            sub-steps, euler_adaptive, the gas sub-steps) is a while_loop or
+            fori_loop, which supports forward-mode AD only. 'reverse' runs
+            them as bounded loops (core/bounded_loop.py: static length,
+            lax.cond skips, jax.checkpoint) so jax.grad/vjp work. Forward
+            values match 'forward' to round-off unless a cap binds
+            (ppm_max_substeps, coag_max_substeps). Checkpoint the caller's
+            time loop too (jax.checkpoint(step_fn) inside the scan) or the
+            backward pass keeps every step's intermediates.
+        ppm_max_substeps: PPM CFL sub-step cap with ad_mode='reverse'
+            (static). A binding cap raises the Courant number above 0.8.
+        ppm_tangent: 'exact' (default) or 'frozen_shape' (PPM condensation
+            only). 'frozen_shape' leaves every value unchanged but
+            differentiates the PPM reconstruction with each bin's sub-bin
+            shape held fixed (condensation_ppm._freeze_shape). The exact
+            tangent can grow without bound through the reconstruction when few
+            particles grow fast in high H2SO4 (docs/prescribed_j.md). It is not
+            the exact derivative of the discrete model.
+        mnfix_trim: MNFIX phase 3 over only the out-of-range bins
+            (mnfix_jax(trim=True): 2-7x faster per call when few bins need
+            fixing, same result) or over every bin (False). None (default) =
+            True with ad_mode='forward', False with 'reverse'; True with
+            'reverse' raises. Set False when vmapping the step over many
+            columns: the trimmed while_loop runs until the slowest column is
+            done, ~5x slower than the full loop under vmap.
+        process_diag: False (default; return value and numerics unchanged).
+            True: the step function ALWAYS returns (Nk, Mk, Gc, info) where info
+            is a dict of float64 jnp scalars 'nuc_kg', 'cond_kg',
+            'coag_growth_kg' [kg per grid cell over the call]. Dry mass is Mk
+            summed over every species column except SRTH2O. nuc_kg / cond_kg are
+            dry mass after minus before each nucleation / condensation
+            application, summed over all applications in the call;
+            coag_growth_kg is sum_k max(Mdry_k after - before, 0) per coagulation
+            application, summed. With gas_substep='adaptive' info also carries
+            the substep keys (n_sub, n_coag, dt_min, hit_cap, ...).
         jit: If True (default), wrap the returned function in ``jax.jit``.
             Callers no longer need to wrap manually. Double-JIT is a no-op.
+        cap_warnings: True (default): a binding gas_max_substeps or
+            coag_max_substeps emits GasSubstepCapWarning / CoagSubstepCapWarning
+            from a jax.debug.callback inside the step. False: no callbacks,
+            nothing is reported by the step itself, so the caller must read
+            info['hit_cap'] and info['coag_dt_left'] (return_substep_info=True)
+            and treat a binding cap as a failure. For vmapped ensembles only:
+            JAX unrolls a debug callback once per batch element, so with the
+            callbacks on, compile time and step time grow linearly with the
+            batch (8192 cells: compile 217 s against 9 s and a step 5.3 s
+            against 0.06 s, 2026-11-23).
 
     Returns:
         A callable step function (JIT-compiled by default).
+
+    Runtime kwargs of the step function (besides those listed in the
+    examples) include coag_kernel_scale: a multiplier on the Brownian
+    coagulation kernel for sensitivity tests (default 1.0 = unscaled and
+    bit-identical to not passing it). It applies to every kernel the
+    coagulation process computes, in all three coag_solvers (euler_fixed:
+    the per-step kernel; euler_adaptive: the initial and every recomputed
+    kernel; heun_adaptive: the kernel of every iteration). A Python float
+    or 0-d array, per cell under vmap; it is a traced argument, so a new
+    value does not recompile. A concrete value < 0 or non-finite raises
+    ValueError (not checkable once traced: inside a caller's jit/vmap, and
+    in the jitted default-layout step, which receives it traced). Nothing
+    outside coagulation is scaled: nucleation, the condensation sink and
+    the gas sub-step criterion have no coagulation term; the coagulation
+    interval length (gas_substep='adaptive') follows the scaled loss.
+    docs/gas_substep.md.
 
     For JIT stability, always pass the same set of kwargs across calls.
 
@@ -960,7 +1161,34 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
         Nk, Mk, Gc = step(..., org_conc=..., nh3_conc=..., fion=...,
                            hno3=..., ulvoc=..., dma=..., hio3=...)
     """
+    if ad_mode not in ('forward', 'reverse'):
+        raise ValueError(f"Unknown ad_mode '{ad_mode}'. "
+                         f"Valid: ['forward', 'reverse']")
+    bounded = ad_mode == 'reverse'
+    if mnfix_trim is None:
+        mnfix_trim = not bounded
+    elif mnfix_trim and bounded:
+        raise ValueError("mnfix_trim=True is a while_loop (forward-mode AD "
+                         "only); use mnfix_trim=False with ad_mode='reverse'")
+    if coag_max_substeps is None:
+        coag_max_substeps = 1024 if bounded else 10000
+
+    if ppm_tangent not in ('exact', 'frozen_shape'):
+        raise ValueError(f"Unknown ppm_tangent '{ppm_tangent}'. "
+                         f"Valid: ['exact', 'frozen_shape']")
     ezcond_fn = ezcond_tfl_jax if 'tfl' in cond_method else ezcond_ppm_jax
+    if ppm_tangent == 'frozen_shape' and ezcond_fn is not ezcond_ppm_jax:
+        raise ValueError("ppm_tangent='frozen_shape' needs PPM condensation "
+                         f"(cond_method='ppm_jit'), not '{cond_method}'")
+    ppm_opts = {}
+    if bounded and ezcond_fn is ezcond_ppm_jax:
+        ppm_opts['ppm_max_substeps'] = ppm_max_substeps
+    if ppm_tangent == 'frozen_shape':
+        ppm_opts['ppm_freeze_shape'] = True
+    if ppm_opts:
+        ezcond_fn = partial(ezcond_ppm_jax, **ppm_opts)
+    if ezcond_fn is ezcond_tfl_jax:
+        ezcond_fn = partial(ezcond_tfl_jax, mnfix_trim=mnfix_trim)
 
     valid = {'so2_chemistry', 'nucleation', 'coagulation', 'condensation', 'dilution'}
     for p in processes:
@@ -978,13 +1206,486 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
             UserWarning, stacklevel=2,
         )
 
+    if coag_solver not in ('euler_fixed', 'euler_adaptive', 'heun_adaptive'):
+        raise ValueError(f"Unknown coag_solver '{coag_solver}'. "
+                         f"Valid: ['euler_fixed', 'euler_adaptive', 'heun_adaptive']")
+
     valid_schemes = {'ricco_dunne', 'zhao2024'}
     if nucl_scheme not in valid_schemes:
         raise ValueError(f"Unknown nucl_scheme '{nucl_scheme}'. Valid: {sorted(valid_schemes)}")
 
     use_zhao = nucl_scheme == 'zhao2024'
+    if not HAS_ORG and use_zhao:
+        raise NotImplementedError(
+            "nucl_scheme='zhao2024' needs organic/NH3/HNO3 species; "
+            f"unsupported with TOMAS_SPECIES={SPECIES_LAYOUT}")
+    if dunne_form not in DUNNE_FORMS:
+        raise ValueError(f"Unknown dunne_form '{dunne_form}'. Valid: {DUNNE_FORMS}")
+    if use_zhao and dunne_form != 'double_exp':
+        raise ValueError("dunne_form is ricco_dunne only; zhao2024 uses its own "
+                         f"Dunne fit (got dunne_form='{dunne_form}')")
+
+    if coag_n_floor is not None and (coag_solver != 'euler_adaptive'
+                                     or not coag_n_floor >= 0.0):
+        raise ValueError("coag_n_floor needs coag_solver='euler_adaptive' "
+                         f"and a value >= 0 (got {coag_n_floor})")
+
+    if gas_substep not in (None, 'adaptive'):
+        raise ValueError(f"Unknown gas_substep '{gas_substep}'. "
+                         f"Valid: [None, 'adaptive']")
+    if gas_substep is not None:
+        if not _GAS_PROCESSES.intersection(processes):
+            raise ValueError("gas_substep='adaptive' needs at least one of "
+                             f"{sorted(_GAS_PROCESSES)} in processes")
+        if (gas_substep_frac <= 0.0 or gas_max_substeps < 1 or gas_min_dt <= 0.0
+                or not coag_interval_frac > 0.0):
+            raise ValueError("gas_substep_frac, gas_min_dt and "
+                             "coag_interval_frac must be > 0 and "
+                             "gas_max_substeps >= 1")
+        if split_chemistry:
+            raise ValueError("split_chemistry is for gas_substep=None; the "
+                             "adaptive path always splits the chemistry")
+    elif return_substep_info:
+        raise ValueError("return_substep_info needs gas_substep='adaptive'")
+    if split_chemistry and not ('so2_chemistry' in processes and 'nucleation' in processes
+                                and processes.index('so2_chemistry')
+                                < processes.index('nucleation')):
+        raise ValueError("split_chemistry needs so2_chemistry before nucleation "
+                         f"in processes, got {list(processes)}")
+
+    def apply(process, Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
+              kwargs):
+        # Time [s] euler_adaptive left uncoagulated (coag_max_substeps bound)
+        coag_left = jnp.float64(0.0)
+        if process == 'so2_chemistry':
+            oh_conc = kwargs.get('oh_conc', 0.0)
+            Gc = so2_oxidation_step(Gc, temp, pres, boxvol, dt, oh_conc, rh)
+
+        elif process == 'nucleation':
+            # Adaptive nucleation sub-stepping, sized from the rate of the
+            # scheme applied below. Ricco+Dunne is not an upper bound on
+            # zhao2024 (it lacks the amine/HNO3/ULVOC/iodine mechanisms).
+            if use_zhao:
+                fn = zhao2024_nucleation_rate(
+                    Gc, temp, pres, boxvol,
+                    kwargs.get('org_conc', 0.0), kwargs.get('nh3_conc', 0.0),
+                    kwargs.get('fion', 0.0),
+                    hno3=kwargs.get('hno3', 0.0),
+                    ulvoc=kwargs.get('ulvoc', 0.0),
+                    dma=kwargs.get('dma', 0.0),
+                    hio3=kwargs.get('hio3', 0.0),
+                    enable_masks=kwargs.get('enable_masks',
+                                            ZHAO2024_ALL_ENABLED),
+                    fn_scale=kwargs.get('fn_scale', 1.0),
+                )[0]
+            else:
+                fn = ricco_dunne_nucleation_rate(
+                    Gc, temp, pres, boxvol,
+                    kwargs.get('org_conc', 0.0), kwargs.get('nh3_conc', 0.0),
+                    kwargs.get('fion', 0.0),
+                    kwargs.get('enable_organic', 1.0),
+                    kwargs.get('enable_inorganic', 1.0),
+                    kwargs.get('fn_scale', 1.0),
+                    kwargs.get('nucl_params'),
+                    dunne_form,
+                )
+            N_total = jnp.sum(Nk)
+            n_nuc = compute_nucleation_substeps(
+                fn, boxvol, dt, N_total,
+                max_nucleation_frac, max_nuc_substeps,
+            )
+            dt_nuc = dt / n_nuc
+
+            if use_zhao:
+                enable_masks = kwargs.get('enable_masks', ZHAO2024_ALL_ENABLED)
+
+                def nuc_body(i, carry):
+                    Nk_s, Mk_s, Gc_s = carry
+                    Nk_s, Mk_s, Gc_s = zhao2024_nucleation_step(
+                        Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, dt_nuc,
+                        kwargs.get('org_conc', 0.0),
+                        kwargs.get('nh3_conc', 0.0),
+                        kwargs.get('fion', 0.0),
+                        hno3=kwargs.get('hno3', 0.0),
+                        ulvoc=kwargs.get('ulvoc', 0.0),
+                        dma=kwargs.get('dma', 0.0),
+                        hio3=kwargs.get('hio3', 0.0),
+                        enable_masks=enable_masks,
+                        fn_scale=kwargs.get('fn_scale', 1.0),
+                        nuc_org_mass_frac=kwargs.get(
+                            'nuc_org_mass_frac', NUC_ORG_MASS_FRAC_DEFAULT),
+                        molar_so4_transfer=molar_so4_transfer,
+                    )
+                    Nk_s, Mk_s = mnfix_jax(Nk_s, Mk_s, xk, ICOMP_NODIAG,
+                                           trim=mnfix_trim)
+                    return (Nk_s, Mk_s, Gc_s)
+            else:
+                def nuc_body(i, carry):
+                    Nk_s, Mk_s, Gc_s = carry
+                    Nk_s, Mk_s, Gc_s = nucleation_step(
+                        Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, dt_nuc,
+                        kwargs.get('org_conc', 0.0),
+                        kwargs.get('nh3_conc', 0.0),
+                        kwargs.get('fion', 0.0),
+                        kwargs.get('enable_organic', 1.0),
+                        kwargs.get('enable_inorganic', 1.0),
+                        kwargs.get('fn_scale', 1.0),
+                        kwargs.get('nucl_params'),
+                        dunne_form,
+                        molar_so4_transfer=molar_so4_transfer,
+                    )
+                    Nk_s, Mk_s = mnfix_jax(Nk_s, Mk_s, xk, ICOMP_NODIAG,
+                                           trim=mnfix_trim)
+                    return (Nk_s, Mk_s, Gc_s)
+
+            Nk, Mk, Gc = loop_fori(
+                0, n_nuc, nuc_body, (Nk, Mk, Gc), bounded,
+                max_iter=max_nuc_substeps)
+            if water_every_process:
+                Mk = equilibrate_water(Mk, rh, temp, water_scheme)
+
+        elif process == 'coagulation':
+            coag_kernel_scale = kwargs.get('coag_kernel_scale', 1.0)
+            if coag_solver == 'euler_adaptive':
+                Nk, Mk, coag_left = euler_step(
+                    Nk, Mk, xk, temp, pres, boxvol, dt,
+                    icomp_nodiag=kwargs.get('icomp_nodiag', ICOMP_NODIAG),
+                    recompute_kernel=True,
+                    max_substeps=coag_max_substeps,
+                    sparse_density=sparse_density,
+                    bounded=bounded,
+                    mnfix_trim=mnfix_trim,
+                    return_dt_left=True,
+                    n_floor=coag_n_floor,
+                    coag_kernel_scale=coag_kernel_scale,
+                )
+            elif coag_solver == 'heun_adaptive':
+                Nk, Mk, coag_left = heun_step(
+                    Nk, Mk, xk, temp, pres, boxvol, dt,
+                    icomp_nodiag=kwargs.get('icomp_nodiag', ICOMP_NODIAG),
+                    rtol=coag_heun_rtol, atol_frac=coag_heun_atol,
+                    max_substeps=coag_max_substeps,
+                    sparse_density=sparse_density,
+                    bounded=bounded,
+                    mnfix_trim=mnfix_trim,
+                    return_dt_left=True,
+                    coag_kernel_scale=coag_kernel_scale,
+                )
+            else:
+                Nk, Mk = coag_euler_step(
+                    Nk, Mk, xk, temp, pres, boxvol,
+                    dt=dt,
+                    icomp_nodiag=kwargs.get('icomp_nodiag', ICOMP_NODIAG),
+                    n_substeps=n_coag_substeps,
+                    sparse_density=sparse_density,
+                    mnfix_trim=mnfix_trim,
+                    coag_kernel_scale=coag_kernel_scale,
+                )
+            if water_every_process:
+                Mk = equilibrate_water(Mk, rh, temp, water_scheme)
+        elif process == 'condensation':
+            Nk, Mk, Gc = _condensation_step_core(
+                Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
+                ezcond_fn=ezcond_fn, water_scheme=water_scheme,
+                sparse_density=sparse_density, bounded=bounded,
+                mnfix_trim=mnfix_trim,
+                molar_so4_transfer=molar_so4_transfer,
+            )
+        elif process == 'dilution':
+            kdil = kwargs.get('kdil', 0.0)
+            Nk, Mk, Gc = dilution_step(
+                Nk, Mk, Gc, dt, kdil,
+                kwargs.get('Nk_bg', jnp.zeros_like(Nk)),
+                kwargs.get('Mk_bg', jnp.zeros_like(Mk)),
+                kwargs.get('Gc_bg', jnp.zeros_like(Gc)),
+            )
+            if water_every_process:
+                Mk = equilibrate_water(Mk, rh, temp, water_scheme)
+        return Nk, Mk, Gc, coag_left
+
+    def _dry_bins(Mk):
+        # Dry mass per bin [kg/cell]: every species column except SRTH2O
+        return jnp.sum(Mk, axis=-1) - Mk[..., SRTH2O]
+
+    def apply_tracked(process, Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha,
+                      dt, kwargs):
+        """apply() plus process_diag counters (nuc, cond, coag_growth) [kg].
+
+        process_diag=False: exactly apply() (the zeros are unused). True:
+        nuc / cond = dry mass after minus before the application;
+        coag_growth = sum_k max(dry_k after - dry_k before, 0).
+        """
+        zero = jnp.float64(0.0)
+        if not process_diag or process not in ('nucleation', 'condensation',
+                                               'coagulation'):
+            Nk, Mk, Gc, left = apply(process, Nk, Mk, Gc, xk, temp, pres,
+                                     boxvol, rh, alpha, dt, kwargs)
+            return Nk, Mk, Gc, left, (zero, zero, zero)
+        before = _dry_bins(Mk)
+        Nk, Mk, Gc, left = apply(process, Nk, Mk, Gc, xk, temp, pres,
+                                 boxvol, rh, alpha, dt, kwargs)
+        delta = _dry_bins(Mk) - before
+        if process == 'coagulation':
+            return Nk, Mk, Gc, left, (
+                zero, zero, jnp.sum(jnp.maximum(delta, 0.0)))
+        d = jnp.sum(delta)
+        if process == 'nucleation':
+            return Nk, Mk, Gc, left, (d, zero, zero)
+        return Nk, Mk, Gc, left, (zero, d, zero)
+
+    def warn_coag_cap(coag_dt_left, dt):
+        # On by default, like the gas cap: the dropped time gets no coagulation
+        if (cap_warnings and coag_solver in ('euler_adaptive', 'heun_adaptive')
+                and 'coagulation' in processes):
+            jax.debug.callback(_warn_coag_cap, coag_dt_left, dt,
+                               coag_max_substeps, ad_mode)
+
+    gas_procs = [p for p in processes if p in _GAS_PROCESSES]
+    other_procs = [p for p in processes if p not in _GAS_PROCESSES]
+    # Half the sub-step's chemistry before nucleation, half after: with all
+    # of it before, nucleation sees the top of the H2SO4 sawtooth,
+    # C*(1 + CS dt/2), and J ~ C^n is n CS dt/2 high (11% at 240 K / 10 ppmv,
+    # f = 0.1). Split, the bias is O((CS dt)^2).
+    split_chem = ('so2_chemistry' in gas_procs and 'nucleation' in gas_procs
+                  and gas_procs.index('so2_chemistry')
+                  < gas_procs.index('nucleation'))
+
+    def _adaptive_gas_step(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
+                           kwargs):
+        """Cover dt with coagulation intervals of adaptive gas sub-steps.
+
+        Gas sub-steps (choose_gas_substep) run until the interval target is
+        reached or nucleation has added coag_interval_frac * N. Then the
+        other processes (coagulation, dilution) run on the interval. The
+        next target shrinks if coagulation removed more than
+        coag_interval_frac * N, and grows at most x2 otherwise.
+        Forward mode: nested while_loops (intervals, gas sub-steps).
+        Reverse mode: one bounded loop over gas sub-steps, ending an
+        interval with lax.cond; same operations in the same order.
+        """
+        # The criterion must see the rate the nucleation step applies
+        if use_zhao:
+            scheme_keys = (('hno3', 0.0), ('ulvoc', 0.0), ('dma', 0.0),
+                           ('hio3', 0.0),
+                           ('enable_masks', ZHAO2024_ALL_ENABLED),
+                           ('nuc_org_mass_frac', None))
+        else:
+            scheme_keys = (('enable_organic', 1.0), ('enable_inorganic', 1.0),
+                           ('nucl_params', None))
+        nuc_kwargs = {k: kwargs.get(k, d) for k, d in (
+            ('org_conc', 0.0), ('nh3_conc', 0.0), ('fion', 0.0),
+            ('fn_scale', 1.0)) + scheme_keys}
+        oh_conc = kwargs.get('oh_conc', 0.0)
+        dt = jnp.asarray(dt, dtype=jnp.float64)
+        eps_t = 1e-12 * dt
+
+        def gas_substep_once(Nk_s, Mk_s, Gc_s, t, t_end, n, dN, diag):
+            dt_min, n_floor, knuc_dt_max, dt_capped, coag_left = diag[:5]
+            pd = diag[5:]
+            # The last allowed sub-step covers the rest of the outer step
+            last = n == gas_max_substeps - 1
+            dt_sub, floored, knuc_dt = choose_gas_substep(
+                Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, rh, alpha, t_end - t,
+                oh_conc, nuc_kwargs, frac=gas_substep_frac,
+                min_dt=gas_min_dt, has_chem='so2_chemistry' in gas_procs,
+                has_nuc='nucleation' in gas_procs,
+                sparse_density=sparse_density, dunne_form=dunne_form,
+                nucl_scheme=nucl_scheme, force_dt=dt - t, force=last)
+            # The cap binds only if the forced step is longer than the one
+            # the criterion chose
+            dt_capped = jnp.where(last & (dt - t > dt_sub),
+                                  jax.lax.stop_gradient(dt - t), dt_capped)
+            dt_sub = jnp.where(last, dt - t, dt_sub)
+            N_before = jnp.sum(Nk_s)
+            for process in gas_procs:
+                dt_p = 0.5 * dt_sub if (split_chem and
+                                        process == 'so2_chemistry') else dt_sub
+                Nk_s, Mk_s, Gc_s, _, d3 = apply_tracked(
+                    process, Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, rh,
+                    alpha, dt_p, kwargs)
+                if process_diag:
+                    pd = tuple(a + b for a, b in zip(pd, d3))
+                if split_chem and process == 'nucleation':
+                    Nk_s, Mk_s, Gc_s, _, _ = apply_tracked(
+                        'so2_chemistry', Nk_s, Mk_s, Gc_s, xk, temp, pres,
+                        boxvol, rh, alpha, 0.5 * dt_sub, kwargs)
+            dN = dN + jnp.maximum(jnp.sum(Nk_s) - N_before, 0.0)
+            diag = (jnp.minimum(dt_min, dt_sub), n_floor + floored,
+                    jnp.maximum(knuc_dt_max, knuc_dt), dt_capped, coag_left) + pd
+            return Nk_s, Mk_s, Gc_s, t + dt_sub, n + 1, dN, diag
+
+        def end_interval(Nk_s, Mk_s, Gc_s, t_int, target):
+            r_coag = jnp.float64(0.0)
+            coag_left = jnp.float64(0.0)
+            coag_growth = jnp.float64(0.0)
+            for process in other_procs:
+                N_before = jnp.sum(Nk_s)
+                Nk_s, Mk_s, Gc_s, left, d3 = apply_tracked(
+                    process, Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, rh,
+                    alpha, t_int, kwargs)
+                coag_growth = coag_growth + d3[2]
+                coag_left = jnp.maximum(coag_left, left)
+                if process == 'coagulation':
+                    r_coag = jax.lax.stop_gradient(
+                        (N_before - jnp.sum(Nk_s)) / jnp.maximum(N_before, 1e-30))
+            shrunk = (t_int * coag_interval_frac
+                      / jnp.where(r_coag > 0.0, r_coag, 1.0))
+            # Rounded down to a power of 2 s: a target continuous in the
+            # inputs would move the interval (and gas sub-step) lengths
+            # smoothly, and gradients cannot see that (stop_gradient)
+            shrunk = 2.0 ** jnp.floor(jnp.log2(jnp.maximum(shrunk, 1e-30)))
+            target = jnp.minimum(
+                2.0 * target,
+                jnp.where(r_coag > coag_interval_frac, shrunk, 2.0 * target))
+            return Nk_s, Mk_s, Gc_s, target, (coag_left, coag_growth)
+
+        def with_coag_left(diag, left):
+            left, coag_growth = left
+            new = diag[:4] + (jnp.maximum(diag[4], left),)
+            if process_diag:
+                new = new + (diag[5], diag[6], diag[7] + coag_growth)
+            return new
+
+        def interval_open(t, t_end, n, dN, N0):
+            return ((t_end - t > eps_t) & (n < gas_max_substeps)
+                    & (dN < coag_interval_frac * N0))
+
+        def n0(Nk_s):
+            return jax.lax.stop_gradient(jnp.sum(Nk_s))
+
+        diag0 = (dt, jnp.int32(0), jnp.float64(0.0), jnp.float64(0.0),
+                 jnp.float64(0.0))
+        if process_diag:
+            diag0 = diag0 + (jnp.float64(0.0),) * 3
+        if not bounded:
+            # Do-while, like the bounded path: every interval takes at least
+            # one sub-step. Testing first would spin forever when the
+            # interval starts closed (N0 == 0: dN < frac*N0 is 0 < 0).
+            def gas_cond(state):
+                return (state[5] == state[8]) | interval_open(
+                    state[3], state[4], state[5], state[6], state[7])
+
+            def gas_body(state):
+                Nk_s, Mk_s, Gc_s, t, t_end, n, dN, N0, n_start, diag = state
+                Nk_s, Mk_s, Gc_s, t, n, dN, diag = gas_substep_once(
+                    Nk_s, Mk_s, Gc_s, t, t_end, n, dN, diag)
+                return Nk_s, Mk_s, Gc_s, t, t_end, n, dN, N0, n_start, diag
+
+            def interval_body(state):
+                Nk_s, Mk_s, Gc_s, t, target, n, n_coag, diag = state
+                t_start = t
+                t_end = t + jnp.minimum(target, dt - t)
+                (Nk_s, Mk_s, Gc_s, t, _, n, _, _, _, diag) = jax.lax.while_loop(
+                    gas_cond, gas_body,
+                    (Nk_s, Mk_s, Gc_s, t, t_end, n, jnp.float64(0.0),
+                     n0(Nk_s), n, diag))
+                Nk_s, Mk_s, Gc_s, target, left = end_interval(
+                    Nk_s, Mk_s, Gc_s, t - t_start, target)
+                return (Nk_s, Mk_s, Gc_s, t, target, n, n_coag + 1,
+                        with_coag_left(diag, left))
+
+            init = (Nk, Mk, Gc, jnp.float64(0.0), dt, jnp.int32(0),
+                    jnp.int32(0), diag0)
+            Nk, Mk, Gc, _, _, n_sub, n_coag, diag = jax.lax.while_loop(
+                lambda s: dt - s[3] > eps_t, interval_body, init)
+        else:
+            def flat_body(state):
+                (Nk_s, Mk_s, Gc_s, t, t_start, t_end, target, n, n_coag, dN,
+                 N0, diag) = state
+                Nk_s, Mk_s, Gc_s, t, n, dN, diag = gas_substep_once(
+                    Nk_s, Mk_s, Gc_s, t, t_end, n, dN, diag)
+
+                def close(c):
+                    Nk_c, Mk_c, Gc_c, target_c, left = end_interval(
+                        c[0], c[1], c[2], t - t_start, c[3])
+                    t_end_c = t + jnp.minimum(target_c, dt - t)
+                    return (Nk_c, Mk_c, Gc_c, target_c, t, t_end_c,
+                            n_coag + 1, jnp.float64(0.0), n0(Nk_c),
+                            with_coag_left(c[4], left))
+
+                def keep(c):
+                    return (c[0], c[1], c[2], c[3], t_start, t_end, n_coag,
+                            dN, N0, c[4])
+
+                (Nk_s, Mk_s, Gc_s, target, t_start, t_end, n_coag, dN,
+                 N0, diag) = jax.lax.cond(
+                    interval_open(t, t_end, n, dN, N0), keep, close,
+                    (Nk_s, Mk_s, Gc_s, target, diag))
+                return (Nk_s, Mk_s, Gc_s, t, t_start, t_end, target, n,
+                        n_coag, dN, N0, diag)
+
+            init = (Nk, Mk, Gc, jnp.float64(0.0), jnp.float64(0.0), dt, dt,
+                    jnp.int32(0), jnp.int32(0), jnp.float64(0.0), n0(Nk),
+                    diag0)
+            (Nk, Mk, Gc, _, _, _, _, n_sub, n_coag, _, _,
+             diag) = bounded_while(lambda s: dt - s[3] > eps_t, flat_body,
+                                   init, gas_max_substeps)
+        dt_min, n_floor, knuc_dt_max, dt_capped, coag_dt_left = diag[:5]
+        hit_cap = dt_capped > 0.0
+        # On by default: a binding cap gives NaN or a wrong answer, and the info
+        # dict is only returned on request. Runs on the host, after the step.
+        # cap_warnings=False (vmapped ensembles): the caller reads info.
+        if cap_warnings:
+            jax.debug.callback(_warn_gas_cap, hit_cap, dt_capped, knuc_dt_max,
+                               dt, gas_max_substeps)
+        warn_coag_cap(coag_dt_left, dt)
+        info = dict(n_sub=n_sub, n_coag=n_coag, dt_min=dt_min,
+                    hit_cap=hit_cap, dt_capped=dt_capped, n_floor=n_floor,
+                    knuc_dt_max=knuc_dt_max, coag_dt_left=coag_dt_left)
+        if process_diag:
+            info.update(nuc_kg=diag[5], cond_kg=diag[6],
+                        coag_growth_kg=diag[7])
+        return Nk, Mk, Gc, info
+
+    def _check_reduced_kwargs(kwargs, strict_tracers=True):
+        """Reduced layout: reject organic/NH3/HNO3 inputs and organic-share
+        controls. Concrete values are checked by value. A Tracer (user-side
+        jit/vmap) cannot be checked, so it raises rather than passing."""
+        for _k in ('org_conc', 'nh3_conc', 'hno3', 'ulvoc', 'dma', 'hio3'):
+            _v = kwargs.get(_k, 0.0)
+            if isinstance(_v, jax.core.Tracer):
+                raise ValueError(
+                    f"{_k} is traced and cannot be verified zero; "
+                    f"unsupported with TOMAS_SPECIES={SPECIES_LAYOUT} "
+                    f"(omit it)")
+            if np.any(np.asarray(_v) != 0.0):
+                raise ValueError(
+                    f"{_k}={_v!r} needs organic/NH3/HNO3 species; "
+                    f"unsupported with TOMAS_SPECIES={SPECIES_LAYOUT}")
+        if 'nucleation' in processes:
+            # No organic slot: nucleated clusters must be pure sulfate, i.e.
+            # nucl_params.org_frac == 0 (the library default is 0.1, so
+            # nucl_params=None is rejected too). Under jit nucl_params is a
+            # Tracer; that case is checked on concrete values before tracing.
+            _np = kwargs.get('nucl_params')
+            _msg = (f"TOMAS_SPECIES={SPECIES_LAYOUT} requires nucl_params with "
+                    f"org_frac == 0 (pure-sulfate clusters), e.g. "
+                    f"DEFAULT_NUCLEATION_PARAMS._replace(org_frac=0.0); got "
+                    f"nucl_params={'None' if _np is None else type(_np).__name__}")
+            if _np is None or not hasattr(_np, 'org_frac'):
+                raise ValueError(_msg)
+            _of = _np.org_frac
+            if not isinstance(_of, jax.core.Tracer) and np.any(np.asarray(_of) != 0.0):
+                raise ValueError(f"{_msg} (org_frac={_of!r})")
+        for _k in ('enable_organic', 'enable_inorganic'):
+            _v = kwargs.get(_k, 1.0)
+            if isinstance(_v, jax.core.Tracer):
+                continue   # validated by the concrete check before jit
+            if not np.all((np.asarray(_v) == 0.0) | (np.asarray(_v) == 1.0)):
+                raise ValueError(
+                    f"{_k}={_v!r} must be 0 or 1 with "
+                    f"TOMAS_SPECIES={SPECIES_LAYOUT}")
 
     def step_fn(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, **kwargs):
+        check_coag_kernel_scale(kwargs.get('coag_kernel_scale', 1.0))
+        if not HAS_ORG:
+            if Mk.shape[-1] != ICOMP or Gc.shape[-1] != N_GAS_SPECIES:
+                raise ValueError(
+                    f"Mk/Gc must have {ICOMP}/{N_GAS_SPECIES} columns for "
+                    f"TOMAS_SPECIES={SPECIES_LAYOUT}, got {Mk.shape}/{Gc.shape}")
+            _check_reduced_kwargs(kwargs)
+            if (kwargs.get('icomp_nodiag', ICOMP_NODIAG) != ICOMP_NODIAG):
+                raise ValueError("icomp_nodiag must equal config ICOMP_NODIAG")
         unknown = set(kwargs) - _VALID_MAKE_STEP_KWARGS
         if unknown:
             warnings.warn(
@@ -993,100 +1694,72 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
                 f"Valid kwargs: {sorted(_VALID_MAKE_STEP_KWARGS)}",
                 UserWarning, stacklevel=2,
             )
-        for process in processes:
-            if process == 'so2_chemistry':
-                oh_conc = kwargs.get('oh_conc', 0.0)
-                Gc = so2_oxidation_step(Gc, temp, pres, boxvol, dt, oh_conc, rh)
-
-            elif process == 'nucleation':
-                # Adaptive nucleation sub-stepping
-                # Rate estimate always uses Ricco+Dunne (fast, conservative)
-                fn = ricco_dunne_nucleation_rate(
-                    Gc, temp, pres, boxvol,
-                    kwargs.get('org_conc', 0.0), kwargs.get('nh3_conc', 0.0),
-                    kwargs.get('fion', 0.0),
-                    kwargs.get('enable_organic', 1.0),
-                    kwargs.get('enable_inorganic', 1.0),
-                    kwargs.get('fn_scale', 1.0),
-                )
-                N_total = jnp.sum(Nk)
-                n_nuc = compute_nucleation_substeps(
-                    fn, boxvol, dt, N_total,
-                    max_nucleation_frac, max_nuc_substeps,
-                )
-                dt_nuc = dt / n_nuc
-
-                if use_zhao:
-                    enable_masks = kwargs.get('enable_masks', ZHAO2024_ALL_ENABLED)
-
-                    def nuc_body(i, carry):
-                        Nk_s, Mk_s, Gc_s = carry
-                        Nk_s, Mk_s, Gc_s = zhao2024_nucleation_step(
-                            Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, dt_nuc,
-                            kwargs.get('org_conc', 0.0),
-                            kwargs.get('nh3_conc', 0.0),
-                            kwargs.get('fion', 0.0),
-                            hno3=kwargs.get('hno3', 0.0),
-                            ulvoc=kwargs.get('ulvoc', 0.0),
-                            dma=kwargs.get('dma', 0.0),
-                            hio3=kwargs.get('hio3', 0.0),
-                            enable_masks=enable_masks,
-                            fn_scale=kwargs.get('fn_scale', 1.0),
-                            nuc_org_mass_frac=kwargs.get(
-                                'nuc_org_mass_frac', NUC_ORG_MASS_FRAC_DEFAULT),
-                            molar_so4_transfer=molar_so4_transfer,
-                        )
-                        Nk_s, Mk_s = mnfix_jax(Nk_s, Mk_s, xk, ICOMP_NODIAG)
-                        return (Nk_s, Mk_s, Gc_s)
-                else:
-                    def nuc_body(i, carry):
-                        Nk_s, Mk_s, Gc_s = carry
-                        Nk_s, Mk_s, Gc_s = nucleation_step(
-                            Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, dt_nuc,
-                            kwargs.get('org_conc', 0.0),
-                            kwargs.get('nh3_conc', 0.0),
-                            kwargs.get('fion', 0.0),
-                            kwargs.get('enable_organic', 1.0),
-                            kwargs.get('enable_inorganic', 1.0),
-                            kwargs.get('fn_scale', 1.0),
-                            nuc_org_mass_frac=kwargs.get(
-                                'nuc_org_mass_frac', NUC_ORG_MASS_FRAC_DEFAULT),
-                            molar_so4_transfer=molar_so4_transfer,
-                        )
-                        Nk_s, Mk_s = mnfix_jax(Nk_s, Mk_s, xk, ICOMP_NODIAG)
-                        return (Nk_s, Mk_s, Gc_s)
-
-                Nk, Mk, Gc = jax.lax.fori_loop(
-                    0, n_nuc, nuc_body, (Nk, Mk, Gc))
-                if water_every_process:
-                    Mk = equilibrate_water(Mk, rh, temp, water_scheme)
-
-            elif process == 'coagulation':
-                Nk, Mk = coag_euler_step(
-                    Nk, Mk, xk, temp, pres, boxvol,
-                    dt=dt,
-                    icomp_nodiag=kwargs.get('icomp_nodiag', ICOMP_NODIAG),
-                    n_substeps=n_coag_substeps,
-                    coag_kernel_scale=kwargs.get('coag_kernel_scale', 1.0),
-                )
-                if water_every_process:
-                    Mk = equilibrate_water(Mk, rh, temp, water_scheme)
-            elif process == 'condensation':
-                Nk, Mk, Gc = _condensation_step_core(
-                    Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt,
-                    ezcond_fn=ezcond_fn, water_scheme=water_scheme,
-                    molar_so4_transfer=molar_so4_transfer,
-                )
-            elif process == 'dilution':
-                kdil = kwargs.get('kdil', 0.0)
-                Nk, Mk, Gc = dilution_step(
-                    Nk, Mk, Gc, dt, kdil,
-                    kwargs.get('Nk_bg', jnp.zeros_like(Nk)),
-                    kwargs.get('Mk_bg', jnp.zeros_like(Mk)),
-                    kwargs.get('Gc_bg', jnp.zeros_like(Gc)),
-                )
-                if water_every_process:
-                    Mk = equilibrate_water(Mk, rh, temp, water_scheme)
+        if use_zhao and kwargs.get('nucl_params') is not None:
+            raise ValueError("nucl_params is ricco_dunne only; "
+                             "zhao2024_nucleation_step does not take it")
+        if not use_zhao and kwargs.get('nuc_org_mass_frac') is not None:
+            # ORG FRACTION single source of truth (ricco_dunne): an explicit
+            # nuc_org_mass_frac is folded into nucl_params.org_frac, which both
+            # nucleation_step and choose_gas_substep (k_nuc uses 1 - org_frac)
+            # read. Default (not passed): nucl_params.org_frac, 0.1.
+            # zhao2024: nucleation_step does NOT read nucl_params; the
+            # cluster is the fixed 0.9 SO4 / 0.1 organic split unless
+            # nuc_org_mass_frac is passed, which is handed to
+            # zhao2024_nucleation_step (and to choose_gas_substep) directly.
+            kwargs = dict(kwargs)
+            _nf = kwargs.pop('nuc_org_mass_frac')
+            _base = kwargs.get('nucl_params')
+            if _base is None:
+                _base = default_nucleation_params(dunne_form)
+            kwargs['nucl_params'] = _base._replace(org_frac=_nf)
+        if gas_substep is None:
+            pd = (jnp.float64(0.0),) * 3
+            for process in processes:
+                dt_p = 0.5 * dt if (split_chemistry and
+                                    process == 'so2_chemistry') else dt
+                Nk, Mk, Gc, coag_left, d3 = apply_tracked(
+                    process, Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha,
+                    dt_p, kwargs)
+                if process_diag:
+                    pd = tuple(a + b for a, b in zip(pd, d3))
+                if process == 'coagulation':
+                    warn_coag_cap(coag_left, dt)
+                if split_chemistry and process == 'nucleation':
+                    Nk, Mk, Gc, _, _ = apply_tracked(
+                        'so2_chemistry', Nk, Mk, Gc, xk, temp, pres, boxvol,
+                        rh, alpha, 0.5 * dt, kwargs)
+            if process_diag:
+                return Nk, Mk, Gc, dict(nuc_kg=pd[0], cond_kg=pd[1],
+                                        coag_growth_kg=pd[2])
+            return Nk, Mk, Gc
+        Nk, Mk, Gc, info = _adaptive_gas_step(
+            Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, kwargs)
+        if return_substep_info or process_diag:
+            return Nk, Mk, Gc, info
         return Nk, Mk, Gc
+    if not jit:
+        return step_fn
+    jitted = jax.jit(step_fn)
+    if dunne_form == 'double_exp' and HAS_ORG:
+        return jitted
 
-    return jax.jit(step_fn) if jit else step_fn
+    def _pre(kwargs):
+        # jit traces every kwarg, so validate concrete values before tracing
+        # and drop verified-zero gases (step_fn defaults them to 0).
+        check_coag_kernel_scale(kwargs.get('coag_kernel_scale', 1.0))
+        if not HAS_ORG:
+            _check_reduced_kwargs(kwargs)
+            kwargs = {k: v for k, v in kwargs.items()
+                      if k not in ('org_conc', 'nh3_conc', 'hno3', 'ulvoc',
+                                   'dma', 'hio3')}
+        return kwargs
+
+    # Inside jit nucl_params is traced, so check its values before tracing.
+    def checked_step_fn(*args, **kwargs):
+        kwargs = _pre(kwargs)
+        if dunne_form != 'double_exp':
+            check_dunne_params(kwargs.get('nucl_params'), dunne_form)
+        return jitted(*args, **kwargs)
+    # the inner jit, so callers and tests can inspect its compile cache
+    checked_step_fn._jitted = jitted
+    return checked_step_fn

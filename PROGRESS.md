@@ -4,6 +4,214 @@ This file tracks all significant changes to the TOMAS-JAX codebase. Entries are 
 
 ---
 
+## 2026-11-25 (Wed) 12:35 PST — `coag_kernel_scale`: coagulation-kernel multiplier in all three coag solvers
+
+- **Added:** runtime kwarg `coag_kernel_scale` of the `make_step` step function (`_VALID_MAKE_STEP_KWARGS`, coagulation group), passed to `coag_euler_step` (`euler_fixed`), `euler_step` (`euler_adaptive`: initial and every recomputed kernel) and `heun_step` (`heun_adaptive`: kernel of every iteration), each of which multiplies `calc_coagulation_kernel(...)` by it. Default 1.0. Same name and `coag_euler_step` signature as Ali's 39535ea (PR #33, `feat/dev-sai-coupling`), so the two merge trivially. For coagulation sensitivity runs of AIDE-SAI's `cesm_adaptive_substep` preset (the fast engine's `FAST_COAG_SCALE` counterpart).
+- **Checks:** `euler.check_coag_kernel_scale`: a concrete value < 0 or non-finite raises ValueError (solver functions, `make_step(jit=False)`, sulfate-layout step via its pre-jit guard); traced values pass unchecked. `_check_reduced_kwargs` does not touch it.
+- **Audit:** no other coagulation kernel or rate on the `make_step` path (gas sub-step criterion CS + n_eff·k_nuc, nucleation schemes, condensation sink); coagulation intervals follow the scaled loss. Legacy multi-process helpers, `diffrax_step`, `coagulation_jax`, `utils/diagnostics.py` and the AAAR box model are not scaled.
+- **Verified (CPU):** `tests/test_coag_kernel_scale.py` (32 tests): 1.0 bit-identical to omitting it for each solver (jit and not), in the production configuration (heun_adaptive + gas_substep='adaptive', traced and constant) and in both species layouts (subprocesses); 0 gives zero coagulation rates (MNFIX still runs: Nk, Mk unchanged for an in-bin state, MNFIX(input) otherwise); scale s over dt = scale 1 over s·dt to <= 1e-15 (asserted 1e-12 fixed, 1e-10 adaptive); N decreases monotonically with s, dry mass closes as for s = 1; no retrace on a new value; per-cell scale under vmap matches single-cell runs. Existing suites pass (coag_adaptive, gas_substep, sulfate_only, smoke, coagulation_logic, and 9 more files importing the touched modules); new file also passes with `TOMAS_SPECIES=sulfate`.
+- **Known:** `euler_adaptive`'s Fortran sub-step floor (1e-10 s, absolute) does not scale, so the time-rescaling identity fails where it binds (near-empty bin next to a full one; 1e-6 in total N). The jitted default-layout step cannot check a negative value (it arrives traced). Python float and float64 array values trace once each.
+- **Review fixes:** make_step's kwarg-checking wrapper (sulfate layout, `dunne_form='single_exp'`) exposes its inner jit as `._jitted`, so the no-retrace test now asserts `_cache_size() == 1` in the sulfate layout too (it was skipped there); scale 0 documented and tested as zero rates + MNFIX (an out-of-bin state comes back as MNFIX(input)); `euler_adaptive` cap at large scales documented (use `heun_adaptive`); new `test_large_scale_production_config` (s = 10, 3 x 360 s: no cap, coag_dt_left 0, finite). Required set 72 passed, 1 skipped; sulfate layout 36 passed (CPU).
+- **Next:** AIDE-SAI wiring of the knob for the `cesm_adaptive_substep` preset (an env knob passed as `coag_kernel_scale=`); push to PR #49 after review.
+
+---
+
+## 2026-11-25 (Wed) PST — Chunk orderings under injection and advected-plume SO2 fields (GPU 1)
+
+- **Added:** `heun_sort_gpu.py --scenario injection|advected` (injection: `--inj-ncells/level/lat/lon` cells at `--so2`; advected: latitude-band patch with Gaussian taper, `--patch-*`), `--hot-ref median|p99` for the bucketed cut, `n_sub_sum_max_over_cells` in the JSON; fixed an int32 overflow in the lockstep-waste sum (the log of the injection run, which used the unfixed script, has invalid waste values for T, lonlat and prod).
+- **Advected patch** (100 ppbv peak, 55,296 cells, 6 h): T 442 s, k1*OH*SO2 42.6 s (10.4x), tiers+T 41.3 s (10.7x), oracle 36.5 s; grid order 4.9x; `columns` 1.2x. `bucketed` selected no cells (p99 cut inside the patch) and equals the production sort.
+- **Injection** (8 cells at 100 ppmv, sunlit lon 335, level 44): T 1968 s, grid order and production sort 730 s (hot chunk 711 s), 16-cell hot chunks 467 s (hot chunk 450 s). The hot cells' own sub-step chain dominates; chunking cannot remove it.
+- **Found:** the first injection pilot at lon 180 was nearly free (night, OH ~400 /cm3 in the snapshot, ~2 sub-steps per step); cost depends on where the plume sits relative to the terminator, since this benchmark holds each cell's OH fixed from one snapshot.
+- **Known:** no NaN or cap hit; per-cell N identical across orderings (batched vs single-cell 2.1e-12 injection, 3.0e-15 advected); timings are noisy (shared host CPU).
+- **Next:** for the injection case the lever is the stiff cells' own algorithm (caps, tolerance, shorter hot period), not chunking; apply the production-tier sort in AIDE-SAI-link PR 20 after asking.
+
+---
+
+## 2026-11-24 (Tue) PST — Chunk ordering for vmapped `heun_adaptive`: GPU test of H2SO4-production sorting (sulfate layout)
+
+- **Added:** `benchmarks/python/heun_sort_gpu.py`: times orderings of the same cells into vmap chunks (lonlat, columns, T, SO2, k1*OH*SO2, tiers+T, bucketed, oracle, T repeated). Asserts `TOMAS_SPECIES=sulfate` and `mnfix_trim=True`; checks batched vs single-cell N and per-cell agreement across orderings; fails on NaN or a binding cap.
+- **Measured** (GPU 0 of the shared node, idle at launch, host CPU shared and loaded; 1,327,104 cells at CESM levels 27-50, file SO2 as background, uniform SO2 in levels 43-45 only; 6 h, dt = 360 s, 40 bins, chunks of 4096): at 100 ppbv, T sort 733 s, k1*OH*SO2 103 s (7.1x), tiers+T 91 s (8.0x), oracle 72 s (10.1x); at 1 ppbv, T 50.6 s, k1*OH*SO2 21.8 s (2.3x), tiers+T 20.0 s (2.5x), oracle 19.8 s. Table in `docs/gpu_deployment.md`. T baseline repeated: 733 vs 734 s. Per-cell N identical across orderings; batched vs single-cell 5.5e-15.
+- **Known:** SO2 is uniform within the elevated band (not a localized plume), so the benefit for a real plume is not measured; `bucketed` as defined (hot >= 10x median production) selected twice the elevated cells and lost; 1e3 ppbv not run (too slow, not realistic); a column-wise memory layout (levels mixed per chunk) is slower than T sorting; PR 20 itself calls make_step at 6 x 60 s without gas_substep.
+- **Next:** try a tighter hot cut for `bucketed`; use the previous coupling step's sub-step count as the sort key (the realistic oracle); apply in AIDE-SAI-link PR 20's chunk loop (`run_microphysics_full`) after asking.
+
+---
+
+## 2026-11-24 (Tue) PST — `TOMAS_SPECIES=sulfate` reduced layout: pure-sulfate clusters required (`org_frac == 0`)
+
+- **Added:** `TOMAS_SPECIES=sulfate` (read once at import, `core/config.py`): `ICOMP=3` (SO4, NH4 placeholder, H2O), no organic/nitrate/SOA slots; organics, NH3, SOA and the box model raise. Default layout unchanged and bit-identical.
+- **Rule:** in the sulfate layout `make_step` with `'nucleation'` requires `nucl_params` with `org_frac == 0` (e.g. `DEFAULT_NUCLEATION_PARAMS._replace(org_frac=0.0)`); `None` (library default 0.1) or `org_frac != 0` raises ValueError, checked on concrete values before jit. Why: the default layout adds the organic share of new clusters to `Mk` without removing any gas; with no organic column that mass would be folded into SO4 from nothing.
+- **Verified (CPU):** `tests/test_sulfate_only.py` runs both layouts with `org_frac = 0` on 6 stratospheric cells incl. a 5 kg SO2 plume cell, 40 bins, `heun_adaptive`: full chain, coag only, cond only. Nk, SO4, SO2, H2SO4 bit-identical; water at most 2.2e-16 relative. Default-layout nucleation, coag_adaptive and smoke tests pass.
+- **Known:** 10 `test_aaar_*` files cannot be collected in the Python 3.10 venv (`tomllib`); `test_aaar_nitrate_gate::test_level3_leaves_no_band_below_the_mode` fails at 5aeacd5 already.
+- **Next:** GPU timing of 44-column vs sulfate-only `heun_adaptive` on CESM cells; H2SO4-production-sorted chunking.
+
+---
+
+## 2026-11-23 (Mon) 16:30 PST — Batched GPU timing of `heun_adaptive` at CESM stratospheric cells; `make_step(cap_warnings=...)`
+
+- **Added:** `make_step(cap_warnings=True)` (`solvers/condensation.py`): `False` drops the gas and coagulation cap-warning `jax.debug.callback`s, which JAX unrolls per batch member under `vmap` (8192 cells: compile 217 s against 9 s, step 5.3 s against 0.06 s). Default unchanged and bit-identical; with `False` the caller reads `info['hit_cap']` / `info['coag_dt_left']`. Test: `test_cap_warnings_false_is_silent_and_values_unchanged` (`tests/test_gas_substep.py`); `test_gas_substep.py` + `test_coag_adaptive.py` 28 passed (CPU).
+- **Added:** `benchmarks/python/heun_cesm_gpu.py` (single-column, GPU guard + memory cap) and `benchmarks/python/heun_cesm_gpu_batch.py` (all cells of CESM levels 43-45 from `/data/training_sims/run`, hour 24 of the 1991-06-02 h1 file, each cell's own T, P, RELHUM, OH; fion 10, study lognormal background; vmap in chunks; refuses to run off an idle GPU; `--verify`, calibration, `--chunk-stride`, `--max-wall-minutes`). Batched against single-cell final N: 4.9e-15 relative (8 cells x 3 SO2).
+- **Measured (full band, GPU 0 of the shared node, idle at launch (0% util), 35 GiB cap, host CPU shared and loaded; 6 h, dt = 360 s, 40 bins, `mnfix_trim=True`, all 165,888 cells at levels 43-45, chunks of 4096 sorted by T; no NaN, no binding cap; peak 0.64 GiB):**
+
+  | SO2 (ppbv) | cells/s | est. 3.87M cells | worst-cell n_sub/step | median-cell mean |
+  |---|---|---|---|---|
+  | 1e-2 | 20,860 | 3.1 min | 1 | 1.0 |
+  | 1e-1 | 18,985 | 3.4 min | 1 | 1.0 |
+  | 1 | 4,302 | 15 min | 8 | 1.0 |
+  | 10 | 1,004 | 64 min | 48 | 1.6 |
+  | 100 | 248 | 4.3 h | 249 | 10.0 |
+  | 1e3 | 54 | 19.9 h | 1486 | 45.0 |
+
+  The 8th-chunk pilot (22,528 cells) agreed within 8%. 1e4 and 1e5 ppbv were skipped (calibration: 1e4 is ~10x the 1e3 time per chunk). Per-cell n_sub and final N were saved (`--save-cells`: `benchmarks/results/heun_cesm_batch/full_*_cells.npz`, cell table `full_cells.npz`).
+- **Added:** `benchmarks/python/heun_chunk_replay.py`, an offline replay of chunk orderings on the saved per-cell n_sub_sum (chunk cost = chunk size x max cell cost, a lower bound on the lockstep cost). Spearman rank correlation of the 1e3 sub-step cost with k1(T,P,RH)*OH is 0.95 (0.97 with T added), with T alone 0.22. Background 0.1 ppbv plus hot cells at 1e3, time for 165,888 cells (T-sorted / SO2-sorted / k*OH*SO2-sorted / oracle): 2 hot cells 41 / 38 / 38 / 38 s; 50 hot 730 / 104 / 104 / 104 s; 5,000 hot 2,640 / 265 / 207 / 179 s. Uniform 1e3: 3,075 s T-sorted, ~1,760 s k*OH*SO2-sorted, ~1,465 s with half-decade k*OH*SO2 tiers plus T, ~900 s oracle. So sorting by T scatters hot cells across chunks (7x with 50 hot cells); the 4M-cell estimates above are for T-sorted chunks at uniform SO2 and overstate a clean domain with a few plumes.
+- **Findings:** `mnfix_trim=True` is 6-8x faster than `False` under vmap on the GPU (opposite of the CLAUDE.md advice, not yet changed there); vmap batch of exactly 1 aborts XLA (`hlo_dataflow_analysis.cc`); memory ~153 KiB per cell, time linear in cells above ~1k; lockstep waste is large at high SO2 (1e3: median cell 50 gas sub-steps per step, max 1321). Details in `docs/gpu_deployment.md`.
+- **Known issues:** CESM `RELHUM` and RH from Q differ by up to 0.5 (median 0.01) and RELHUM reaches the 0.99 clip in some cells; the CESM files have no ion rate, so fion is the constant 10; the background aerosol is the study lognormal, not CESM's CARMA bins; 43-62 hPa cells are not representative of the whole 70-level grid; the batch was timed on one idle GPU of a shared node.
+- **Next (idea, not run):** a full-domain test of chunk ordering. Load all 70 levels at the same snapshot (3.87M cells; `--levels` already accepts them), set a uniform background of 0.1 ppbv SO2 everywhere and overwrite levels 43-45 to 1e2 ppbv (optionally also 2 / 50 / 5,000 random cells at 1e3), and time three orderings on the GPU: T, k1*OH*SO2, and half-decade k1*OH*SO2 tiers plus T. Needs a per-cell SO2 field (`so2_kg_cells` already takes one) and an `--order` option in `heun_cesm_gpu_batch.py`; save per-chunk times and per-cell n_sub (`--save-cells`) to check `heun_chunk_replay.py` against the measurement. Estimated 30-40 min of GPU time for three orderings at 1e2 (1e3 in the band would be ~50 min each); the background levels' cost is unmeasured (tropospheric T, P, OH differ from 43-62 hPa) and could be much higher. Check the GPU is idle first (`source ~/gpu_env.sh`). Also open: a mixed-chunk GPU check of the lower-bound replay model; previous-step n_sub as an ordering key, plume spreading and state history are not modelled; 1e4 and 1e5 ppbv only if wanted (hours to days).
+
+---
+
+## 2026-11-20 (Fri) PST — `make_step(coag_solver='heun_adaptive')`: error-controlled Heun coagulation
+
+- **Added:** `heun_step` (`solvers/euler.py`), `coag_solver='heun_adaptive'` with `coag_heun_rtol`/`coag_heun_atol` in `make_step`; the coagulation cap warning covers it; reverse mode via the bounded loop. Opt-in, defaults unchanged. `test_heun_adaptive` in `tests/test_coag_adaptive.py` (9 pass). Benchmark kind `ha_f0.1_360` in `gas_substep_euler_adaptive.py`.
+- **Documented:** `docs/gas_substep.md` (algorithm, why the Fortran limit and the floor fail, grid results).
+- **Known issues:** about half the L1 N of `euler_adaptive` on the tropical grid at 40 and 80 bins, but 1.1–2.5× the time except where `euler_adaptive` hits its cap; rtol 1e-2 gives the same time and error as 3e-3 on the grid (no cost lever); not Fortran-parity.
+- **Next:** count Heun iterations per coagulation interval; if it is ~1, the cost is the per-step price (kernel + two rate evaluations), and the lever is a cheaper second stage or longer intervals.
+
+---
+
+## 2026-11-20 (Fri) PST — `make_step(coag_n_floor=...)`: floor on the `euler_adaptive` number limit
+
+- **Added:** `coag_n_floor` (default `None`) in `make_step`, `n_floor` in `euler_step` and `_compute_adaptive_dt`: bins with N at or below the floor are left out of the number sub-step limit. Needs `coag_solver='euler_adaptive'` and a value ≥ 0 (`ValueError`). `build(coag_n_floor=...)` in `gas_substep_convergence.py`, kinds `nf0.01`/`nf0.001` in `gas_substep_coag_interval.py`, `benchmarks/python/coag_speed_eval.py` (config timing/L1 screen). Docs: `docs/gas_substep.md`, `CLAUDE.md`.
+- **Checked:** off is bit-identical to HEAD (24 arrays); `tests/test_coag_adaptive.py` (two new tests) and `test_gas_substep.py` pass (25); coagulation-only dry mass budget ≤ 1e-9.
+- **Known issue:** not validated on 80 bins; stays opt-in.
+
+---
+
+## 2026-11-15 21:10 PST — Tests: reverse mode with default arguments, `coag_euler_step` against the sequential MNFIX
+
+- **Why (review):** the first check in `test_default_is_fixed_euler` takes the same path twice, so it only pins the default. Nothing tested `jax.grad` through `coag_euler_step`, the error from the forward-only `trim=True`, or a whole coagulation trajectory against `tests/reference/mnfix_sequential.py`.
+- **Added:** `test_coag_euler_step_grad` (default arguments, `jax.grad` against central FD, rel 1e-6; with the existing `test_mnfix_grad_matches_jacfwd` and `test_diffrax_step_grad` this covers MNFIX, `coag_euler_step` and `diffrax_step`) and `test_mnfix_trim_fails_clearly_in_reverse_mode` (`mnfix_jax(trim=True)` and `coag_euler_step(mnfix_trim=True)` raise JAX's reverse-mode `ValueError`) in `tests/test_reverse_mode.py`. `test_coag_euler_trajectory_matches_sequential_reference` in `tests/test_mnfix.py`: 30 jitted 60 s steps, 1e13 #/cell at 3 nm on a 50 nm mode (without MNFIX, N is up to 15% different), reference MNFIX patched in; tolerance 32 ulp at every step. The difference grows from 1 ulp at step 1 to ~10 ulp at step 30 (~40 ulp by step 60): coagulation's N² feedback amplifies the FMA differences, so the `CLAUDE.md` note "1 ulp, not growing" holds for its milder state, not for this one.
+- **Docstring:** `test_default_is_fixed_euler` says what its first check covers.
+- **Tests:** `test_mnfix.py`, `test_reverse_mode.py`, `test_coag_adaptive.py`: 56 passed.
+
+## 2026-11-15 20:50 PST — Dunne S1 vs S2 comparison: state the H2SO4 range
+
+- **Doc fix (review):** `docs/nucleation.md` said the two Dunne forms "agree within about a factor of 2" at 208–223 K and gave "47–200×" at 190 K without the H2SO4 they hold at. The H2SO4 exponents differ, so S2/S1 scales as [H2SO4]^−0.33 (neutral) and [H2SO4]^−0.64 (ion); the ratio does not depend on `fion` or pressure. Replaced with a table of S2/S1 at 190/208/223/248 K × H2SO4 1e5–1e9 cm⁻³ (computed with `dunne_nucleation_rate`). The factor-of-2 agreement holds for binary neutral at 1e6–1e7 cm⁻³ only; binary ion agrees within 2 only near 1e7 (223 K) and 1e8 (208 K). The 190 K figures are 47× at 1e7 and 204× at 1e6 cm⁻³.
+
+---
+
+## 2026-11-15 20:40 PST — Gas sub-step validation scripts and `run_map` brought over from `dlm`
+
+- **Why:** `CLAUDE.md` says to rerun the gas sub-step grid after changing the controller or the coagulation intervals, and `docs/gas_substep.md` defines the test of record by names in those scripts (`reference(so2)`, `FD_CELLS`, `FD_H`, `MERGE`, `INVALID_TANGENT`, `TROPICAL_AFGL`, `run_map.dt_for`), but the scripts were only on `dlm`.
+- **Added (unchanged copies from `dlm`):** `benchmarks/python/gas_substep_psd80.py`, `benchmarks/python/gas_substep_convergence.py`, `sensitivities/dunne_nuc/run_map.py`, `sensitivities/dunne_nuc/sabre_bins.py`; `TROPICAL_AFGL` in `sensitivities/dunne_nuc/common.py` (the only difference from `dlm`'s copy). `.gitignore`: `sensitivities/*/results/`.
+- **Checked on this branch's library:** `gas_substep_convergence --smoke` PASS; `gas_substep_psd80.run_one` at 20 km / 1 ppbv, 1 h, kinds f0.1 and ref_split, runs; `gas_substep_psd80 --check` PASS on the existing results (computed with `dlm`'s library, so this checks the loading and judging code, not this branch's numbers); `run_map --smoke` runs. The full 80-bin grid has not been rerun on this branch.
+- **Docs:** `CLAUDE.md` (file layout, gas sub-step rule, testing item 9; MNFIX: bit-identical standalone, may differ by ulps fused into a larger jit or under `vmap`), branch notes in `docs/gas_substep.md`, `docs/prescribed_j.md`, `docs/nucleation_sensitivity.md`.
+- **Still on `dlm` only:** `plot_gas_substep_*.py`, `ppm_tangent_stability.py`, `prescribed_j.py` and the other phase scripts.
+
+## 2026-11-15 20:10 PST — `euler_adaptive`: warn when `coag_max_substeps` binds
+
+- **Issue (review):** `ad_mode='reverse'` lowers the `coag_max_substeps` default from 10000 to 1024, and `euler_step` drops the rest of dt when the cap binds, without saying so. 3e10 cm⁻³ in bin 0, 280 K, dt = 60 s: N = 2.58e7 in reverse mode against 1.76e7 in forward mode (47% high).
+- **Fix:** `euler_step(return_dt_left=True)` returns the time it left uncovered. `make_step` emits `CoagSubstepCapWarning` (a `RuntimeWarning`, from a `jax.debug.callback` after the coagulation process or after the adaptive gas step, outside any `cond`, so skipped branches under `vmap` cannot trigger it; it counts the batch members that hit the cap) in both AD modes. With `gas_substep='adaptive'`, `info['coag_dt_left']` is the longest time dropped in any coagulation interval. Values are unchanged.
+- **Docs:** `docs/gas_substep.md` (cap row, the reverse/forward difference, and the cost of reverse + `gas_substep='adaptive'` + `vmap`: every iteration up to `gas_max_substeps` runs, ~61 s per step against 9 ms forward), `CLAUDE.md`.
+- **Tests:** `test_cap_warns` (`tests/test_coag_adaptive.py`): forward, reverse, `vmap` with one capped member, and no warning when the cap does not bind. `test_coag_adaptive.py`, `test_coagulation_bin_ratio.py`, `test_gas_substep.py`, `test_reverse_mode.py`, `test_smoke.py`, `test_24h_scenarios.py`: 148 passed, 650 skipped.
+- **Files:** `tomas_jax/solvers/euler.py`, `tomas_jax/solvers/condensation.py`, `tests/test_coag_adaptive.py`, `docs/gas_substep.md`, `CLAUDE.md`.
+
+## 2026-11-15 19:25 PST — `dunne_form='single_exp'` no longer runs on Table S1 coefficients
+
+- **Bug (review):** `params=None` always meant `DEFAULT_NUCLEATION_PARAMS` (Table S1), so `dunne_form='single_exp'` without `DUNNE_TABLE_S2_PARAMS` put the double-exponential coefficients into the single-exponential formula (u_bn = 9.7, v_bn = 12.6 → ln k ≈ 7), giving rates orders of magnitude off with no warning. The `make_step` example in `docs/nucleation.md` did exactly that if `nucl_params` was left out.
+- **Fix:** `params=None` now means `default_nucleation_params(dunne_form)` (Table S2 for `'single_exp'`) in `dunne_nucleation_rate`, `nucleation_step` and the gas sub-step loss frequency. `check_dunne_params` raises `ValueError` when `'single_exp'` gets params whose Dunne (u, v) pairs match Table S1 (e.g. `NucleationParams()._replace(rho_nuc=...)`). It reads values, so it is skipped for traced params; `make_step(dunne_form='single_exp')` wraps its jitted step to check `nucl_params` before tracing. `'double_exp'` and its `make_step` return value are unchanged.
+- **Tests:** `test_single_exp_none_uses_table_s2`, `test_single_exp_rejects_table_s1` (`tests/test_nucleation_gradients.py`). `test_nucleation_gradients.py`, `test_nucleation.py`, `test_gas_substep.py`, `test_reverse_mode.py`: 112 passed.
+- **Known limitation:** Table S1 params passed as traced values (inside a caller's own `jit`/`grad`/`vmap`) are not caught.
+- **Files:** `tomas_jax/physics/nucleation.py`, `tomas_jax/solvers/condensation.py`, `tomas_jax/solvers/gas_substep.py`, `tests/test_nucleation_gradients.py`, `docs/nucleation.md`, `CLAUDE.md`.
+
+## 2026-11-15 — `make_step` rejects options that would be ignored
+
+- `split_chemistry=True` with `gas_substep='adaptive'` now raises `ValueError` (it was silently ignored; the adaptive path always splits).
+- With `nucl_scheme='zhao2024'`, a non-default `dunne_form` raises at the factory and a non-`None` `nucl_params` raises when the step is called/traced: zhao2024 uses its own default Dunne coefficients and its sub-step count comes from `zhao2024_nucleation_rate` (since 3bea063), so both were ignored.
+- **Tests:** `test_bad_arguments_rejected` (extended), `test_zhao2024_rejects_nucl_params`. `tests/test_gas_substep.py` + `tests/test_nucleation.py`: 84 passed.
+- **Files:** `tomas_jax/solvers/condensation.py`, `tests/test_gas_substep.py`.
+
+## 2026-11-15 — Adaptive gas sub-steps: `gas_min_dt` reachable on long coagulation intervals
+
+- **Bug (review):** `choose_gas_substep`'s candidates were max(Δt_rem/2^k, floor), k = 0…23, so the finest was max(Δt_rem/2^23, `gas_min_dt`). When Δt_rem > 2^23·`gas_min_dt` (≈ 8389 s at the default 1e-3 s, i.e. only very long coagulation intervals) `gas_min_dt` could not be reached and a failing criterion floored at Δt_rem/2^23 instead (≈ 0.012 s at Δt_rem = 1e5 s).
+- **Fix:** the floor min(`gas_min_dt`, Δt_rem) is appended as an explicit last rung (25 candidates; the forced step stays the extra one after it). Outer steps of 60 s are bit-identical (10 steps at 217 K / 100 ppmv, 217 K / 1 ppmv, 190 K / 10 ppmv: Nk, Mk, Gc equal), so the 80-bin grid of record was not rerun.
+- **Tests:** `test_floor_reached_on_long_interval[False|True]` (fails on the old code: dt_sub = Δt_rem/2^23). `tests/test_gas_substep.py` + `tests/test_reverse_mode.py`: 28 passed.
+- **Files:** `tomas_jax/solvers/gas_substep.py`, `tests/test_gas_substep.py`, `docs/gas_substep.md`.
+
+## 2026-11-13 — `make_step` nucleation sub-steps follow the zhao2024 rate
+
+- **Bug:** `make_step`'s nucleation branch sized `n_nuc` (`compute_nucleation_substeps`) from `ricco_dunne_nucleation_rate` for both schemes; its comment called that "conservative". It is not an upper bound on zhao2024: both contain Dunne, but zhao2024 adds the HNO₃, ULVOC, amine and iodine mechanisms, ignores `org_conc` and uses the default Dunne coefficients whatever `nucl_params` says. With `org_conc = 0` Ricco+Dunne ≤ zhao2024 always.
+- **Fix:** with `nucl_scheme='zhao2024'`, `fn` is `zhao2024_nucleation_rate(...)[0]` with the zhao2024 kwargs. ricco_dunne is bit-identical (forward and reverse, 3 steps at 190 K / 100 ppmv and 217 K / 1 ppmv). zhao2024 fixed-dt results change where the extra mechanisms dominate: one 60 s nucleation+coagulation step (217 K, 1e4 cm⁻³ background, H₂SO₄ 1e7 cm⁻³, hio3 = 2e7) was 14.3% low in N against 600 × 0.1 s, now 8.3% (hio3 = 3e7: 18.9% → 13.6%; the rest is coagulation run once on the step).
+- **Tests:** `test_make_step_zhao2024_substeps_follow_zhao_rate` (`tests/test_nucleation.py`; fails on the old code). `test_nucleation.py`, `test_gas_substep.py`, `test_reverse_mode.py`, `test_nucleation_gradients.py`: 107 passed.
+- **Files:** `tomas_jax/solvers/condensation.py`, `tests/test_nucleation.py`, `docs/nucleation.md`, `docs/zhao2024_nucleation.md`.
+
+## 2026-11-13 — Adaptive gas sub-steps follow the zhao2024 rate
+
+- **Bug (review):** `h2so4_loss_frequency` always used `ricco_dunne_nucleation_rate`, and `_adaptive_gas_step` passed neither `nucl_scheme` nor the zhao2024 inputs (`hno3`, `ulvoc`, `dma`, `hio3`, `enable_masks`). With `nucl_scheme='zhao2024'` the step applied `zhao2024_nucleation_step` but chose its length from a different rate, so the "clamp cannot fire" guarantee did not hold where the amine, HNO₃, organic or iodine mechanisms dominate J. Reproduced: H₂SO₄ 1e6 cm⁻³, hio3 = 1e8 cm⁻³, 217 K: one 60 s step with true k_nuc·Δt = 680, reported as 5e-6.
+- **Fix:** `h2so4_loss_frequency` / `choose_gas_substep` take a static `nucl_scheme`; for zhao2024 J is `zhao2024_nucleation_rate` (total over the enabled mechanisms) and the loss per cluster 0.9·`_MNUC`·V, the H₂SO₄ that step removes. `make_step` passes its `nucl_scheme` and the scheme's kwargs. ricco_dunne results are bit-identical (forward and reverse, 190 K / 100 ppmv and 217 K / 1 ppmv, 3 steps), so the 80-bin grid of record was not rerun.
+- **Known:** zhao2024's iodine and pure-organic clusters are charged to H₂SO₄; with no resupply the gas runs out and the sub-steps floor at `gas_min_dt` (reported in `n_floor`). The per-step nucleation sub-step count also used the Ricco+Dunne rate for zhao2024; fixed in the entry above.
+- **Tests:** `test_zhao2024_loss_frequency_is_the_step_removal`, `test_zhao2024_iodine_clamp_never_fires` (both fail on the old code). `tests/test_gas_substep.py` + `tests/test_reverse_mode.py`: 26 passed.
+- **Files:** `tomas_jax/solvers/gas_substep.py`, `tomas_jax/solvers/condensation.py`, `tests/test_gas_substep.py`, `docs/gas_substep.md`, `CLAUDE.md`.
+
+## 2026-11-13 — Adaptive gas sub-steps: a binding `gas_max_substeps` now warns and is reported
+
+- **Bug (report):** when `gas_max_substeps` binds, the last sub-step takes the whole rest of the outer step. The cap counts sub-steps per outer step, so the number needed grows with dt: at 217 K / 18200 Pa / 100 ppmv about 4,500 per 60 s and 41,000 per 600 s, against the default 16,384. Reproduced: one 600 s step at 100 ppmv gives N = NaN (the forced 369 s sub-step fires the nucleation clamp and the burst sends the fixed-Euler coagulation to NaN; without coagulation N = 5.2e9 #/cm³ against 1.25e8 with cap 200,000). At 1 ppmv, cap 64 gives 7.58e6 against 7.83e6. Nothing warned, `info['knuc_dt_max']` was computed before the override (0.0255, "clamp did not fire"), and `hit_cap` was the only signal, and only with `return_substep_info=True`.
+- **Fix:** `choose_gas_substep(force_dt=, force=)` evaluates the forced step as one more candidate, so `knuc_dt_max` covers the steps actually taken (5.2e10 and 4.6 in the two cases above). New `info['dt_capped']` (length of the forced sub-step, 0 if none); `hit_cap` now means the forced step was longer than the criterion's choice (it was `n_sub >= cap`). Every adaptive step runs a `jax.debug.callback` that emits `GasSubstepCapWarning` (a `RuntimeWarning`, exported from `solvers/condensation.py`) when the cap binds, whether or not `return_substep_info` is on. Under `vmap` it counts the batch members that hit the cap. There is no finite fallback on purpose: any answer after the cap binds is wrong, and a finite one would hide it. Values are unchanged (same N in all four cases above).
+- **Tests:** `test_binding_cap_warns_and_reports_the_forced_step[forward|reverse]`, `test_cap_warning_under_vmap` (only the capped member counted; an uncapped batch stays silent). `tests/test_gas_substep.py` + `tests/test_reverse_mode.py`: 24 passed.
+- **Docs:** `docs/gas_substep.md` (the cap scales with the outer dt, what a binding cap does, the warning, the info fields), `make_step` docstring, `CLAUDE.md`.
+- **Next:** a run with a long outer dt at high SO2 should scale `gas_max_substeps` with dt; a per-second cap would be an API change and was not made.
+- **Files:** `tomas_jax/solvers/gas_substep.py`, `tomas_jax/solvers/condensation.py`, `tests/test_gas_substep.py`, `docs/gas_substep.md`, `CLAUDE.md`.
+
+## 2026-11-13 — Adaptive gas sub-steps: forward loop no longer stalls on a closed interval
+
+- **Bug:** in `make_step(gas_substep='adaptive')` with `ad_mode='forward'`, the gas sub-step `while_loop` tested `interval_open` before its first sub-step. An interval is open while dN < `coag_interval_frac`·N0 and dN starts at 0, so with N0 = 0 (empty box, no `coagulation` in `processes` to put TINY values back) or `coag_interval_frac` <= 0 the test was 0 < 0: no sub-step, t never moved, and the outer `while_loop` spun inside XLA. The bounded (reverse) path already took one sub-step before testing and finished on the same inputs.
+- **Fix:** the forward gas loop is now a do-while: it carries the sub-step count at the start of the interval and always takes that first sub-step, as the bounded path does. `make_step` raises `ValueError` for `coag_interval_frac` <= 0. Runs with N0 > 0 are bit-identical to before (checked at 217 K, 10 ppbv and 100 ppmv, 3 steps of 60 s).
+- **Tests:** `tests/test_gas_substep.py::test_empty_box_terminates[forward|reverse]` (empty box with so2_chemistry, nucleation, condensation; the forward case hung on the previous commit) and a `coag_interval_frac=0.0` case in `test_bad_arguments_rejected`. `tests/test_gas_substep.py` and `tests/test_reverse_mode.py`: 21 passed.
+- **Files:** `tomas_jax/solvers/condensation.py`, `tests/test_gas_substep.py`, `docs/gas_substep.md`, `CLAUDE.md`.
+
+## 2026-11-13 — MNFIX: differentiable by default, trimmed loop opt-in (PR review)
+
+- **What:** `mnfix_jax(trim=False)` (new default) runs phase 3 as a `fori_loop(0, nbins)`. Each iteration still writes only rows k and kk, and in-range bins are identities. `trim=True` is the previous `while_loop` from the first to the last out-of-range bin. `make_step(mnfix_trim=None)` uses `trim=True` with `ad_mode='forward'` and the full loop with `'reverse'`; `mnfix_trim=True` with `'reverse'` raises. `coag_euler_step`, `euler_step`, `ezcond_tfl_jax` and `_condensation_step_core` take `mnfix_trim` (default False). The `bounded` argument is removed from `mnfix_jax` and `coag_euler_step`, which both gained it on this branch: `bounded=True` had run all nbins iterations anyway. `ezcond_tfl_jax` keeps `bounded` for the shared `ezcond_fn` interface; it does nothing there.
+- **Why (review comment):** with the trimmed while_loop as the default, every caller that did not pass `bounded=True` lost reverse-mode AD that it had on `main`. That included `diffrax_step`, whose only AD mode is reverse (diffrax's adjoint is a `custom_vjp`), so gradients through Tsit5 coagulation were impossible. `coagulation_jax`, `soa_partitioning`, `box/aerosol_step` and the legacy scan-fused loops in `solvers/condensation.py` were affected the same way. They all use the differentiable default now. `make_step` keeps the fast path.
+- **Results:** both settings are bit-identical to `tests/reference/mnfix_sequential.py`. `make_step` defaults are bit-identical to the previous commit (PPM, TFL, `euler_adaptive` and `gas_substep='adaptive'` at 40 and 80 bins, 20 steps). Jitted single call on a lognormal state with 0 / 1 / 3 / 10 bins out of range: 40 bins, trim 15 / 15 / 27 / 34 µs vs full 50 µs; 80 bins, trim 16 / 20 / 49 / 56 µs vs full 104–109 µs. With many bins out of range (random states), trim 94 / 119 µs vs full 102 / 158 µs at 40 / 80 bins; the original port on `main` took 140 / 287 µs. Under vmap over 64 states the full loop is ~5× faster (0.33 / 0.85 ms vs 1.7 / 4.2 ms), so vmapped ensembles should pass `make_step(mnfix_trim=False)`.
+- **Tests:** `tests/test_mnfix.py` runs the reference, jvp, bin-skipping and vmap tests for both `trim` settings. `tests/test_reverse_mode.py` adds `test_mnfix_grad_matches_jacfwd`, `test_diffrax_step_grad` (grad vs central FD, 1e-6; it fails on the previous commit with the while_loop reverse-mode error) and `test_mnfix_trim_rejected_in_reverse_mode`.
+- **Known issues (not from this change):** `jax.grad` through `diffrax_step` is NaN on the extreme random MNFIX test states (empty bins, mass above the grid), and it is NaN with `main`'s MNFIX too; the test uses a lognormal state. The `level1_volatility` fingerprint tests fail in the last digits on the previous commit as well. AAAR driver tests need `tuvx_photolysis` (`TUVX_JAX_ROOT`).
+- **Files:** `tomas_jax/core/mnfix_jax.py`, `solvers/diffrax.py`, `solvers/euler.py`, `solvers/condensation.py`, `physics/condensation_tfl_jax.py`, `tests/test_mnfix.py`, `tests/test_reverse_mode.py`, `docs/gas_substep.md`, `CLAUDE.md`.
+
+## 2026-11-12 — `make_step(split_chemistry=True)` (library only)
+
+- **What:** at fixed dt, run the SO2 chemistry dt/2 before and dt/2 after nucleation, as the adaptive path already does. With all the chemistry first, nucleation sees H2SO4 at the top of the step's rise, so J ~ C^n is high by about n*CS*dt/2 (first order in dt); split, the bias is O((CS*dt)^2). Default `False` is bit-identical; needs `so2_chemistry` before `nucleation` in `processes` (else `ValueError`); fixed dt only.
+- **Why:** the 80-bin fixed-dt reference was first order in dt: at 13 km / 1 ppmv it nucleated 2.3% more than a split run and put adaptive f = 0.1 at L1 number 0.050 (against the split reference it is 0.002-0.003). Split 0.5 s is 0.0014 off split 0.125 s there; unsplit 0.5 s is 0.022 off.
+- **Files:** `tomas_jax/solvers/condensation.py`; `tests/test_gas_substep.py` (`test_split_chemistry_fixed_dt`, bad-argument case); `docs/gas_substep.md` (split chemistry at fixed dt, the 80-bin check over altitude, sensitivity no longer tested); `CLAUDE.md`.
+- **Not in this PR:** the 80-bin benchmark and its plots stay on `dlm` (`benchmarks/python/gas_substep_psd80.py`, now altitude x SO2 on the AFGL tropical atmosphere against a split-chemistry reference; it tests L1 number and dry mass only, because every tangent, the references included, is 0.16-0.28 off a finite difference in the ~2-4 nm bins at 15 km / 100 ppbv).
+
+## 2026-11-10 — Adaptive gas sub-steps and reverse-mode AD into dev (library only)
+
+**Branch**: `adaptive-substep` (from `origin/dev`), PR into `dev`. Library, tests and docs of
+commit a064445 from `dlm`, plus the library changes it builds on (differentiable
+`NucleationParams`/`dunne_form`, `sparse_density`, vectorised MNFIX with the reference test).
+The sensitivity studies (`sensitivities/dunne_nuc/phase*.py`, `run_map.py`, ...) and the
+`benchmarks/python/gas_substep_*`, `plot_gas_substep_*`, `lognormal_fit`, `ppm_tangent_stability`
+and `reverse_mode_cost` scripts stay on `dlm`.
+
+- `solvers/gas_substep.py`, `make_step(gas_substep='adaptive')`: SO2 chemistry -> nucleation ->
+  condensation sub-stepped by the H2SO4 budget (CS + nucleation loss), coagulation and dilution on
+  coagulation intervals. Off (`None`) is bit-identical. `docs/gas_substep.md`.
+- `core/bounded_loop.py`, `make_step(ad_mode='reverse')`: traced-trip-count loops become bounded
+  scans, so `jax.grad`/`vjp` work; matches forward mode to <= 1e-11.
+- `ppm_tangent='frozen_shape'` (opt-in, PPM only; values bit-identical).
+- Tests: `test_gas_substep`, `test_reverse_mode`, `test_ppm_tangent`, `test_mnfix`,
+  `test_coag_adaptive`, `test_sparse_density`, `test_nucleation_gradients`;
+  `sensitivities/dunne_nuc/common.py` is the runner they use.
+- Docs: CLAUDE.md, `docs/{gas_substep,nucleation,nucleation_sensitivity,prescribed_j,stratosphere_setup}.md`.
+
+**Known issues**: the validation of record (`gas_substep_psd80.py --check`, ~70 CPU-h) lives on
+`dlm`, so docs that name it point at a script not on `dev`. f = 0.1 passes every cell except the
+two PPM invalid-tangent cells.
+
+**Next steps**: bring the benchmark and plotting scripts and the Phase 2-4 studies over from `dlm`.
+
+---
+
 ## 2026-10-23 (Fri) — Urban air: VOC selector benzene / toluene / m-xylene (MCM v3.3.1), stacked on the full-day Urban (B1)
 
 **Branch**: `urban-toluene` (from `urban-full-day`, PR #30); PR #31. Shantanu (2026-10-22, verbatim):
@@ -2943,3 +3151,7 @@ The PPM closure step (`M_cs = M_dry_integral - M_noncond`) systematically lost ~
 
 ### Validation
 - Mass conservation < 1e-13 relative error for coagulation
+
+## 2026-11-21 (Sat) PST — heun_adaptive h0 = dt
+
+`heun_step` initial step is dt instead of 1 s (`h0=None`). Reran the tropical grid at 40 and 80 bins: total time 848 s / 4001 s (was 863 s / 4116 s), max L1 N 24 h 0.016 / 0.018, valid 48/48 and 47/48. rtol 1e-2 gives no change. Next: cheaper second rates evaluation at 80 bins.
