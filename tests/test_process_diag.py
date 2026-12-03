@@ -138,6 +138,70 @@ def test_coag_growth_nonnegative(pop_state, solver, gas_substep):
     assert g > 0.0          # populated bins coagulate into larger ones
 
 
+# ------------------------------------------------------- bin-resolved arrays
+
+BIN_KEYS = ('nuc_bin_kg', 'cond_bin_kg', 'coag_gain_bin_kg', 'coag_loss_bin_kg')
+
+
+@pytest.mark.parametrize('solver', COAG_SOLVERS)
+@pytest.mark.parametrize('gas_substep', [None, 'adaptive'])
+def test_bin_resolved_invariants(pop_state, solver, gas_substep):
+    kw = dict(gas_substep=gas_substep) if gas_substep else {}
+    out = _call(make_step(['nucleation', 'coagulation', 'condensation'],
+                          coag_solver=solver, process_diag=True, **kw),
+                pop_state, 60.0)
+    info = out[3]
+    for k in BIN_KEYS:
+        assert info[k].shape == (NBINS,) and info[k].dtype == jnp.float64
+    for scal, arr in (('nuc_kg', 'nuc_bin_kg'), ('cond_kg', 'cond_bin_kg'),
+                      ('coag_growth_kg', 'coag_gain_bin_kg')):
+        np.testing.assert_allclose(float(info[scal]), float(jnp.sum(info[arr])),
+                                   rtol=1e-10)
+        assert float(info[scal]) > 0.0
+    assert bool(jnp.all(info['coag_gain_bin_kg'] >= 0.0))
+    assert bool(jnp.all(info['coag_loss_bin_kg'] >= 0.0))
+    assert float(jnp.sum(info['coag_loss_bin_kg'])) > 0.0
+
+
+@pytest.mark.parametrize('gas_substep', [None, 'adaptive'])
+def test_coag_gain_minus_loss_is_zero(pop_state, gas_substep):
+    kw = dict(gas_substep=gas_substep) if gas_substep else {}
+    procs = ['coagulation'] if not gas_substep else ['nucleation',
+                                                     'coagulation']
+    info = _call(make_step(procs, coag_solver='heun_adaptive',
+                           process_diag=True, **kw), pop_state, 60.0)[3]
+    g = float(jnp.sum(info['coag_gain_bin_kg']))
+    l = float(jnp.sum(info['coag_loss_bin_kg']))
+    # coagulation conserves dry mass per application, so gain == loss
+    np.testing.assert_allclose(g - l, 0.0, atol=1e-9 * g)
+
+
+def test_bin_arrays_zero_when_process_off(state):
+    info = _call(make_step(['coagulation'], process_diag=True), state, 10.0)[3]
+    assert float(jnp.max(jnp.abs(info['nuc_bin_kg']))) == 0.0
+    assert float(jnp.max(jnp.abs(info['cond_bin_kg']))) == 0.0
+    info = _call(make_step(['nucleation', 'condensation'], process_diag=True),
+                 state, 10.0)[3]
+    assert float(jnp.max(info['coag_gain_bin_kg'])) == 0.0
+    assert float(jnp.max(info['coag_loss_bin_kg'])) == 0.0
+
+
+def test_bin_resolved_under_vmap(pop_state):
+    import jax
+    Nk, Mk, Gc, xk = pop_state
+    step = make_step(['nucleation', 'coagulation', 'condensation'],
+                     coag_solver='heun_adaptive', process_diag=True)
+    Nk2 = jnp.stack([Nk, 2.0 * Nk]); Mk2 = jnp.stack([Mk, 2.0 * Mk])
+    Gc2 = jnp.stack([Gc, Gc])
+    f = jax.vmap(lambda n, m, g: step(n, m, g, xk, *ENV[:3], ENV[3], ENV[4],
+                                      30.0, **NUC_KW))
+    info = f(Nk2, Mk2, Gc2)[3]
+    assert info['nuc_bin_kg'].shape == (2, NBINS)
+    np.testing.assert_allclose(np.asarray(info['cond_kg']),
+                               np.asarray(jnp.sum(info['cond_bin_kg'], -1)),
+                               rtol=1e-10)
+
+
 # --------------------------------------------------- nuc_org_mass_frac = 0.0
 
 def test_org_frac_zero_nucleation_step(state):

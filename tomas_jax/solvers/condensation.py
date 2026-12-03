@@ -1100,7 +1100,15 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
             dry mass after minus before each nucleation / condensation
             application, summed over all applications in the call;
             coag_growth_kg is sum_k max(Mdry_k after - before, 0) per coagulation
-            application, summed. With gas_substep='adaptive' info also carries
+            application, summed. Bin-resolved, shape (nbins,), also summed over
+            applications: 'nuc_bin_kg', 'cond_bin_kg' (signed per-bin dry-mass
+            change), 'coag_gain_bin_kg' (sum of max(dM_k, 0)) and
+            'coag_loss_bin_kg' (sum of max(-dM_k, 0)) per coagulation
+            application; sums of the first, second and third equal 'nuc_kg',
+            'cond_kg', 'coag_growth_kg'. With gas_substep='adaptive'
+            coagulation runs once per coagulation interval, so gain/loss are
+            per interval (netting within an interval, not within a sub-step).
+            With gas_substep='adaptive' info also carries
             the substep keys (n_sub, n_coag, dt_min, hit_cap, ...).
         jit: If True (default), wrap the returned function in ``jax.jit``.
             Callers no longer need to wrap manually. Double-JIT is a no-op.
@@ -1407,31 +1415,45 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
         # Dry mass per bin [kg/cell]: every species column except SRTH2O
         return jnp.sum(Mk, axis=-1) - Mk[..., SRTH2O]
 
+    def _diag_zeros(Nk):
+        # process_diag accumulator layout (7): nuc, cond, coag_growth [scalar],
+        # nuc_bin, cond_bin, coag_gain_bin, coag_loss_bin [(nbins,)]
+        zb = jnp.zeros(Nk.shape, jnp.float64)
+        z = jnp.float64(0.0)
+        return (z, z, z, zb, zb, zb, zb)
+
     def apply_tracked(process, Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha,
                       dt, kwargs):
-        """apply() plus process_diag counters (nuc, cond, coag_growth) [kg].
+        """apply() plus process_diag counters [kg] (the 7-tuple of _diag_zeros).
 
-        process_diag=False: exactly apply() (the zeros are unused). True:
-        nuc / cond = dry mass after minus before the application;
-        coag_growth = sum_k max(dry_k after - dry_k before, 0).
+        process_diag=False: exactly apply(); the 5th return is None (callers
+        guard on process_diag). True:
+        nuc / cond = dry mass after minus before the application (scalar and
+        per-bin signed); coag_growth = sum_k max(dry_k after - dry_k before, 0)
+        with coag_gain_bin = max(d_k, 0), coag_loss_bin = max(-d_k, 0).
         """
-        zero = jnp.float64(0.0)
-        if not process_diag or process not in ('nucleation', 'condensation',
-                                               'coagulation'):
+        if not process_diag:
             Nk, Mk, Gc, left = apply(process, Nk, Mk, Gc, xk, temp, pres,
                                      boxvol, rh, alpha, dt, kwargs)
-            return Nk, Mk, Gc, left, (zero, zero, zero)
+            return Nk, Mk, Gc, left, None
+        zeros = _diag_zeros(Nk)
+        if process not in ('nucleation', 'condensation', 'coagulation'):
+            Nk, Mk, Gc, left = apply(process, Nk, Mk, Gc, xk, temp, pres,
+                                     boxvol, rh, alpha, dt, kwargs)
+            return Nk, Mk, Gc, left, zeros
         before = _dry_bins(Mk)
         Nk, Mk, Gc, left = apply(process, Nk, Mk, Gc, xk, temp, pres,
                                  boxvol, rh, alpha, dt, kwargs)
         delta = _dry_bins(Mk) - before
+        z, zb = zeros[0], zeros[3]
         if process == 'coagulation':
-            return Nk, Mk, Gc, left, (
-                zero, zero, jnp.sum(jnp.maximum(delta, 0.0)))
+            gain = jnp.maximum(delta, 0.0)
+            return Nk, Mk, Gc, left, (z, z, jnp.sum(gain), zb, zb, gain,
+                                      jnp.maximum(-delta, 0.0))
         d = jnp.sum(delta)
         if process == 'nucleation':
-            return Nk, Mk, Gc, left, (d, zero, zero)
-        return Nk, Mk, Gc, left, (zero, d, zero)
+            return Nk, Mk, Gc, left, (d, z, z, delta, zb, zb, zb)
+        return Nk, Mk, Gc, left, (z, d, z, zb, delta, zb, zb)
 
     def warn_coag_cap(coag_dt_left, dt):
         # On by default, like the gas cap: the dropped time gets no coagulation
@@ -1517,13 +1539,14 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
         def end_interval(Nk_s, Mk_s, Gc_s, t_int, target):
             r_coag = jnp.float64(0.0)
             coag_left = jnp.float64(0.0)
-            coag_growth = jnp.float64(0.0)
+            dcoag = _diag_zeros(Nk_s) if process_diag else None
             for process in other_procs:
                 N_before = jnp.sum(Nk_s)
                 Nk_s, Mk_s, Gc_s, left, d3 = apply_tracked(
                     process, Nk_s, Mk_s, Gc_s, xk, temp, pres, boxvol, rh,
                     alpha, t_int, kwargs)
-                coag_growth = coag_growth + d3[2]
+                if process_diag:
+                    dcoag = tuple(a + b for a, b in zip(dcoag, d3))
                 coag_left = jnp.maximum(coag_left, left)
                 if process == 'coagulation':
                     r_coag = jax.lax.stop_gradient(
@@ -1537,13 +1560,13 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
             target = jnp.minimum(
                 2.0 * target,
                 jnp.where(r_coag > coag_interval_frac, shrunk, 2.0 * target))
-            return Nk_s, Mk_s, Gc_s, target, (coag_left, coag_growth)
+            return Nk_s, Mk_s, Gc_s, target, (coag_left, dcoag)
 
         def with_coag_left(diag, left):
-            left, coag_growth = left
+            left, dcoag = left
             new = diag[:4] + (jnp.maximum(diag[4], left),)
             if process_diag:
-                new = new + (diag[5], diag[6], diag[7] + coag_growth)
+                new = new + tuple(a + b for a, b in zip(diag[5:], dcoag))
             return new
 
         def interval_open(t, t_end, n, dN, N0):
@@ -1556,7 +1579,7 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
         diag0 = (dt, jnp.int32(0), jnp.float64(0.0), jnp.float64(0.0),
                  jnp.float64(0.0))
         if process_diag:
-            diag0 = diag0 + (jnp.float64(0.0),) * 3
+            diag0 = diag0 + _diag_zeros(Nk)
         if not bounded:
             # Do-while, like the bounded path: every interval takes at least
             # one sub-step. Testing first would spin forever when the
@@ -1634,7 +1657,9 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
                     knuc_dt_max=knuc_dt_max, coag_dt_left=coag_dt_left)
         if process_diag:
             info.update(nuc_kg=diag[5], cond_kg=diag[6],
-                        coag_growth_kg=diag[7])
+                        coag_growth_kg=diag[7], nuc_bin_kg=diag[8],
+                        cond_bin_kg=diag[9], coag_gain_bin_kg=diag[10],
+                        coag_loss_bin_kg=diag[11])
         return Nk, Mk, Gc, info
 
     def _check_reduced_kwargs(kwargs, strict_tracers=True):
@@ -1726,7 +1751,7 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
                 _base = default_nucleation_params(dunne_form)
             kwargs['nucl_params'] = _base._replace(org_frac=_nf)
         if gas_substep is None:
-            pd = (jnp.float64(0.0),) * 3
+            pd = _diag_zeros(Nk) if process_diag else None
             for process in processes:
                 dt_p = 0.5 * dt if (split_chemistry and
                                     process == 'so2_chemistry') else dt
@@ -1742,8 +1767,10 @@ def make_step(processes, cond_method='ppm_jit', nucl_scheme='ricco_dunne',
                         'so2_chemistry', Nk, Mk, Gc, xk, temp, pres, boxvol,
                         rh, alpha, 0.5 * dt, kwargs)
             if process_diag:
-                return Nk, Mk, Gc, dict(nuc_kg=pd[0], cond_kg=pd[1],
-                                        coag_growth_kg=pd[2])
+                return Nk, Mk, Gc, dict(
+                    nuc_kg=pd[0], cond_kg=pd[1], coag_growth_kg=pd[2],
+                    nuc_bin_kg=pd[3], cond_bin_kg=pd[4],
+                    coag_gain_bin_kg=pd[5], coag_loss_bin_kg=pd[6])
             return Nk, Mk, Gc
         Nk, Mk, Gc, info = _adaptive_gas_step(
             Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, kwargs)
