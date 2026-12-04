@@ -93,13 +93,16 @@ state = step(state, dt, ..., coag_hamaker=HAMAKER_H2SO4)          # traced step 
   `euler_fixed`, 1e-9 adaptive solvers); with `'chan2001'` it is the paper's
   hard-sphere kernel, a different kernel from `None` (see above).
 
-Enhancement on the 40-bin grid, equal pairs, each form against its own hard
-spheres (first bin Dp = 2.31 nm, last 15.3 um; pure sulfate):
+Enhancement for equal pairs, each form against its own hard spheres, from the
+smallest TOMAS bin (Dp = 2.31 nm) to Dp = 1 um (pure sulfate, 1770 kg/m3):
 
-| Condition | `chan2001` | `carma-vdw` |
+| Condition | `chan2001` | CARMA-JAX |
 |---|---|---|
-| 298 K / 101325 Pa | 2.25 -> 1.25 | 1.82 -> 1.00 |
-| 217 K / 5500 Pa | 2.43 -> 1.28 | 1.90 -> 1.00 |
+| 298 K / 101325 Pa | 2.25 -> 1.25 | 1.82 -> 1.03 |
+| 217 K / 5500 Pa | 2.43 -> 1.30 | 1.90 -> 1.10 |
+
+CARMA-JAX is carma-jax's `setup_ckern_jit` as retrieved (sqrt(2) in the Fuchs
+delta, no E0 factor) against its own hard spheres, at the same two diameters.
 
 Against TOMAS's hard-sphere kernel (`None`), `chan2001` is 1.03-2.23x at 298 K
 and 1.06-2.42x at 217 K over all pairs.
@@ -135,15 +138,21 @@ rescales kernels.
   4 Dp_i Dp_j/(Dp_i+Dp_j)^2 (`calc_vdw_enhancement`) is the same ratio, so they
   agree for unequal pairs too. The carma-jax difference is only the
   transition-regime hard-sphere form.
+- `benchmarks/python/coag_vdw_validation_v2.py` (same inputs and checks as
+  `coag_vdw_validation.py`; outputs `*_v2.png`, `coag_vdw_curves_v2.npz`): panel
+  (b) divides `chan2001` by its own hard-sphere kernel (A = 0), not by
+  `coag_hamaker=None`, and shows CARMA-JAX as retrieved (sqrt(2), no E0)
+  against its own hard spheres.
 - `benchmarks/python/coag_vdw_validation.py` (`uv sync --extra dev --extra
   validation`) writes `benchmarks/results/coag_vdw/coag_vdw_validation.png` and
   `coag_vdw_curves.npz`. Panel (a): Chan & Mozurkewich Fig. 5 (equal H2SO4/H2O
   particles, 298 K, 1 atm, r = 20-65 nm; 29 digitized points, approximate:
   +-0.01 in k, +-0.05 nm in r, symmetric error bars assumed). The paper's k is
   half the standard pair kernel (Eq. 26, 25), so paper k = TOMAS K/2. The
-  figure compares the data and the paper's fit with TOMAS `chan2001`, TOMAS
-  `carma-vdw` and TOMAS hard spheres (`coag_hamaker=None`). Panel (b): K /
-  K(`coag_hamaker=None`) vs diameter 1.7 nm - 1 um for both forms, equal pairs
+  figure compares the data and the paper's fit with TOMAS `chan2001`, CARMA-JAX
+  as retrieved and TOMAS hard spheres (`coag_hamaker=None`). Panel (b): K /
+  K(`coag_hamaker=None`) vs diameter 1.7 nm - 1 um for `chan2001` and CARMA-JAX
+  (its kernel over TOMAS's hard-sphere kernel), equal pairs
   and 1.7 nm + D, at 298 K / 1013 hPa and 217 K / 55 hPa. Against `None`,
   `chan2001` includes its change of hard-sphere kernel (the shoulder at
   100-300 nm at 298 K is the Sceats/Cunningham kernel being up to 1.18x
@@ -153,10 +162,11 @@ rescales kernels.
     1640 kg/m3 for 72.5 wt%): 0.999-1.000 over 20-65 nm; the 0.1% is TOMAS's
     viscosity power law. The script asserts 0.995-1.002.
   - Enhancement vs own hard spheres over r = 24.5-63.5 nm (paper 1.30-1.58):
-    paper formula 1.580-1.301, TOMAS `chan2001` 1.580-1.301, `carma-vdw`
-    1.218-1.059.
+    paper formula 1.580-1.301, TOMAS `chan2001` 1.580-1.301, CARMA-JAX as
+    retrieved 1.418-1.166.
   - chi2/N vs the 29 digitized points: paper Sceats + vdW 1.20, TOMAS
-    `chan2001` 1.20, `carma-vdw` 8.52, TOMAS hard sphere 12.65.
+    `chan2001` 1.20, CARMA-JAX as retrieved (A = 6.4e-20 J) 2.34, TOMAS hard sphere
+    12.65.
   - The re-implemented paper curves sit up to 10% from the lines as drawn in
     Fig. 5 (Fuchs 0.988 / 0.615 against ~0.90 / ~0.65 at r = 20 / 65 nm;
     Sceats + vdW 1.729 / 0.884 against ~1.75 / ~0.92), so a few % of the
@@ -255,13 +265,84 @@ What it shows:
 
 **Hamaker constants from molecular constants (Hirschfelder et al. 1954).**
 S&P cite Hirschfelder, Curtiss & Bird for the molecular constants behind A.
-The usual route is London's: A = pi^2 C rho_i rho_j, with C the dispersion
-coefficient and rho the molecular number density, and C = 4 eps sigma^6 from
-Lennard-Jones parameters. The S&P text and Hirschfelder's tables were not
-accessible here, so the exact form S&P use is unverified. H2SO4 is unlikely
-to be in Hirschfelder's 1954 tables. A rough water estimate with the commonly
-quoted eps/k ~ 809 K and sigma ~ 2.64 A gives A ~ 1.7e-19 J (A/kT ~ 40 at
-298 K), also unverified.
+`references/physics/Hirschfelder-*.pdf` is a scan with no text layer; it was
+OCR'd and read page by page, and each value below was re-read from the page
+image by a second reader. The route is London's pairwise sum,
+A = pi^2 C rho_i rho_j, with C the r^-6 coefficient (E = -C/r^6).
+`benchmarks/python/hamaker_from_hirschfelder.py` does the arithmetic.
+
+What the book has (printed pages):
+- C = 4 eps sigma^6 is the r^-6 coefficient of the LJ potential (Eq. 13.3-39);
+  London, like molecules: C = 3/4 alpha^2 h nu0 (Eq. 13.3-15); unlike:
+  Eq. 13.3-14/28; Slater-Kirkwood Eq. 13.3-31; combining rules
+  C_ab = sqrt(C_aa C_bb) (13.3-29), sigma_ab, eps_ab (3.6-8/9).
+- Water has no 6-12 constants (it is not in Table I-A, p. 1110-1113). It has
+  Stockmayer constants, eps/k = 380 K, sigma = 2.65 A (Table 3.10-1, p. 214;
+  373 K, 2.68 A from Joule-Thomson, Table 3.10-3), and viscosity constants
+  with the dipole term, 230.9 K, 2.824 A (Table 8.6-1, p. 599). Table 13.5-1
+  (p. 988) gives water alpha = 1.48e-24 cm^3, h nu0 = 18 V and a dispersion
+  coefficient of 47e-60 erg cm^6 (= 4.7e-78 J m^6).
+- SO2: 252 K, 4.290 A (viscosity, Table I-A); alpha = 37.2e-25 cm^3
+  (Table 13.2-3, p. 950).
+- Table 13.3-1 (p. 966): the LJ coefficient 4 eps sigma^6 is 1.5-2.5x the
+  calculated dispersion coefficient for every gas except H2 and He.
+- **Not in the book:** H2SO4 or SO3 (any constant), Hamaker summation over
+  volumes, Lifshitz theory for dielectric bodies, a Kirkwood-Muller formula
+  as such, effective electron numbers or ionization energies for water or SO2,
+  and non-additivity beyond a mention. The only macroscopic result is a
+  molecule near a conducting wall (Casimir-Polder, Eq. 13.3-40, p. 967).
+
+Resulting A for liquid water at 298 K (rho = 997 kg/m^3):
+
+| Route | A [J] | A/kT |
+|---|---|---|
+| 4 eps sigma^6, Stockmayer 380 K, 2.65 A | 7.97e-20 | 19.4 |
+| 4 eps sigma^6, Stockmayer (JT) 373 K, 2.68 A | 8.37e-20 | 20.3 |
+| 4 eps sigma^6, viscosity 230.9 K, 2.824 A | 7.09e-20 | 17.2 |
+| London 3/4 alpha^2 h nu0, book's alpha and 18 V | 5.19e-20 | 12.6 |
+| Slater-Kirkwood, n0 = 8 (assumed) | 7.03e-20 | 17.1 |
+| Lifshitz water (not from the book) | 3.7e-20 | 9.0 |
+
+For H2SO4/H2O at 60-75 wt% (rho 1.50-1.67 g/cm^3) every number is a proxy
+estimate, because the acid is absent: acid treated as water 3.4-4.7e-20 J; SO2
+London with water 4.2-4.6e-20 J (SO2 ionization energy 12.3 eV from outside
+the book); SO2 LJ with water 1.1-1.2e-19 J. The choice of proxy moves A by
+2-5x; a central range is 4e-20 to 1.2e-19 J (A/kT 10-29).
+
+Reading it against the fits:
+- The `chan2001` fit, 6.4e-20 J (A/kT 15.7), sits inside the London range for
+  water and the mixture proxies. The molecular route supports its order of
+  magnitude.
+- The S&P/Alam fit, 7.7e-19 J (A/kT 187), is 6-23x above every London
+  estimate; nothing in Hirschfelder supports an A that large. Its fit is a
+  formulation-dependent refit (above), not a physical Hamaker constant, so
+  S&P/Alam with a physical A of ~1e-19 J would give a much weaker enhancement
+  than the Chan & Mozurkewich data (the data constrain only Kn_D ~ 0.25-0.9).
+- Caveats: pairwise London sums overestimate condensed-phase A (water: 1.4-2.3x
+  Lifshitz), and 4 eps sigma^6 overstates the dispersion part (Table 13.3-1;
+  the Stockmayer fits also absorb the dipole terms). A magnetic-susceptibility
+  route (Eq. 13.3-30) gave 3.4e-19 J but needs chi from outside the book and was
+  discarded.
+
+**S&P/Alam at the physical A values** (`benchmarks/python/coag_vdw_alam_physical.py`,
+equal pairs; V = enhancement over its own Fuchs hard sphere):
+
+| A [J] (A/kT at 298 K) | chi2/N, Fig. 5 | V at 1.7 nm / 10 nm / 1 um, 298 K | same, 217 K / 55 hPa |
+|---|---|---|---|
+| 3.7e-20 (9.0) | 15.7 | 2.29 / 1.91 / 0.74 | 2.50 / 2.45 / 0.83 |
+| 6.4e-20 (15.6) | 11.9 | 2.59 / 2.14 / 0.81 | 2.85 / 2.79 / 0.91 |
+| 8e-20 (19.4) | 10.4 | 2.73 / 2.24 / 0.84 | 3.01 / 2.95 / 0.94 |
+| 1.2e-19 (29.2) | 7.9 | 3.02 / 2.45 / 0.89 | 3.33 / 3.27 / 1.00 |
+| 7.7e-19 (187, refit) | 0.93 | 4.97 / 3.83 / 1.22 | 5.58 / 5.43 / 1.38 |
+
+(Fuchs hard sphere: chi2/N 12.1.) With an A in the molecular range the S&P/Alam
+enhancement stays within 0.6-1.37x of `chan2001` at its own A = 6.4e-20 J
+(1.7 nm - 1 um), instead of up to 2.3x with the refit, but it fits Fig. 5
+no better than hard spheres until A reaches ~1e-19 J. The viscous term puts V
+below 1 for micron-size pairs (0.74-0.89 at 298 K). The 7.7e-19 J fit is only
+reachable by an A that is 6x above the molecular estimates, so the 2.3x spread
+between the formulations at nucleation sizes is a formulation effect
+that physical A values mostly remove.
 
 **Size dependence and retardation (Marlow 1980b, 1981).** Marlow (1980b)
 replaced the Hamaker potential for water droplets with the Lifshitz potential,

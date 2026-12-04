@@ -415,6 +415,9 @@ def main():
             npz[f"b_{tag}_carmajax_sqrt2_{pair}"] = b_
             print(f"[{tag}] {pair}: carma-jax ratio without/with sqrt(2): "
                   f"{(a_ / b_).min():.4f}-{(a_ / b_).max():.4f}")
+        # CARMA-JAX as retrieved (vdW on, sqrt(2), no E0) over TOMAS hard spheres
+        fig_b_none[(tag, "carma_asis")] = (
+            _carma_brownian(Dgrid, T, P, RHO_GRID, True, True) / K_hs["carma-vdw"])
         for form in ("chan2001", "carma-vdw"):
             K_v = tomas_K(Dgrid, T, P, RHO_GRID, HAMAKER_H2SO4, form)
             R = K_v / K_hs[form]
@@ -455,7 +458,8 @@ def main():
             label="Chan & Mozurkewich fit (Sceats + vdW, A = 6.4e-13 erg)")
     ax.plot(r_nm, curves["tomas_chan2001"], color=C_CHAN, lw=1.8, ls="--",
             label="TOMAS 'chan2001'")
-    ax.plot(r_nm, curves["tomas_carma"], color=C_CARMA, lw=1.8, label="TOMAS 'carma-vdw'")
+    ax.plot(r_nm, curves["carmajax_vdw_sqrt2"], color=C_CARMA, lw=1.8,
+            label="CARMA-JAX (as retrieved: sqrt(2), no E0)")
     ax.plot(r_nm, curves["tomas_hs"], color=C_HS, lw=1.8, ls="-.",
             label="TOMAS hard sphere (coag_hamaker=None)")
     ax.set_xlim(20, 65); ax.set_ylim(0, 3.5)
@@ -467,17 +471,19 @@ def main():
     for col, (T, P) in enumerate(CASES_B):
         tag = f"{int(T)}K_{int(P)}Pa"
         axb = fig.add_subplot(gs[1, col])
-        for form, c_, name in (("chan2001", C_CHAN, "TOMAS 'chan2001'"),
-                               ("carma-vdw", C_CARMA, "TOMAS 'carma-vdw'")):
+        for form, c_, name in (("chan2001", C_CHAN, "TOMAS 'chan2001'"),):
             R = fig_b_none[(tag, form)]
             if not np.all(np.isfinite(R)):
                 raise ValueError(f"non-finite panel (b) data {tag} {form}")
             axb.plot(Dgrid * 1e9, np.diag(R), color=c_, lw=2.2, label=f"{name}, equal sizes")
             axb.plot(Dgrid * 1e9, R[0, :], color=c_, lw=1.2, ls="--", label=f"{name}, 1.7 nm + D")
+        Rj = fig_b_none[(tag, "carma_asis")]
+        axb.plot(Dgrid * 1e9, np.diag(Rj), color=C_CARMA, lw=2.2, label="CARMA-JAX, equal sizes")
+        axb.plot(Dgrid * 1e9, Rj[0, :], color=C_CARMA, lw=1.2, ls="--", label="CARMA-JAX, 1.7 nm + D")
         axb.axhline(1.0, color=C_HS, lw=1.5, ls="-.", label="TOMAS hard sphere (coag_hamaker=None)")
         axb.set_xscale("log")
         axb.set_xlabel("Diameter D [nm]")
-        axb.set_ylabel("K / K(coag_hamaker=None)")
+        axb.set_ylabel("K / K_TOMAS(coag_hamaker=None)")
         axb.set_title(f"(b) {int(T)} K, {P/100:.0f} hPa")
         axb.legend(fontsize=8)
     png = os.path.join(OUT_DIR, "coag_vdw_validation.png")

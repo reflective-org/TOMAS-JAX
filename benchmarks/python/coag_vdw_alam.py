@@ -209,13 +209,13 @@ def main():
     r_nm = np.linspace(20, 65, 91)
     a_m = r_nm * 1e-9
     curves = {
-        "chan2001, A = 6.4e-20 J": (k_chan(a_m, HAMAKER_H2SO4), "#d95f02", "-"),
-        f"chan2001, best A = {best['chan2001']:.1e} J": (k_chan(a_m, best["chan2001"]), "#d95f02", ":"),
-        "S&P/Alam, A = 6.4e-20 J": (k_alam(a_m, HAMAKER_H2SO4), "#1f78b4", "-"),
-        f"S&P/Alam, best A = {best['S&P/Alam']:.1e} J": (k_alam(a_m, best["S&P/Alam"]), "#1f78b4", ":"),
-        "Fuchs hard sphere": (np.array([fuchs_hs(a, T_A, P_A, RHO_PAPER) for a in a_m]) * to_unit, "0.4", "-."),
+        "chan2001, A = 6.4e-20 J": (k_chan(a_m, HAMAKER_H2SO4), "#d95f02", "-", 1.8),
+        # f"chan2001, best A = {best['chan2001']:.1e} J": (k_chan(a_m, best["chan2001"]), "#d95f02", ":"),
+        # "S&P/Alam, A = 6.4e-20 J": (k_alam(a_m, HAMAKER_H2SO4), "#1f78b4", "-"),
+        f"S&P/Alam, best A = {best['S&P/Alam']:.1e} J": (k_alam(a_m, best["S&P/Alam"]), "#33a02c", ":", 2.5),
+        "Fuchs hard sphere": (np.array([fuchs_hs(a, T_A, P_A, RHO_PAPER) for a in a_m]) * to_unit, "0.4", "-.", 1.8),
     }
-    for i, (lab, (y, _, _)) in enumerate(curves.items()):
+    for i, (lab, (y, _, _, _)) in enumerate(curves.items()):
         npz[f"a_curve{i}"] = y
     np.savez(os.path.join(OUT_DIR, "coag_vdw_alam.npz"), **npz)
 
@@ -224,8 +224,8 @@ def main():
     ax = fig.add_subplot(gs[0, :])
     ax.errorbar(rd, kd, yerr=sd, fmt="o", color="k", ms=4, capsize=2.5, lw=1,
                 label="Chan & Mozurkewich data (digitized, approx.)")
-    for lab, (y, c_, ls) in curves.items():
-        ax.plot(r_nm, y, color=c_, ls=ls, lw=1.8, label=lab)
+    for lab, (y, c_, ls, lw) in curves.items():
+        ax.plot(r_nm, y, color=c_, ls=ls, lw=lw, label=lab)
     ax.set_xlim(20, 65); ax.set_ylim(0, 3.5)
     ax.set_xlabel("Radius [nm] (equal-size particles, 298 K, 1 atm)")
     ax.set_ylabel("k [1e-9 cm$^3$/s] (paper convention, K/2)")
@@ -238,14 +238,14 @@ def main():
         for pair, lw, ls in (("equal", 2.2, "-"), ("1.7nm+D", 1.2, "--")):
             ch, va, vb = panel_b[(tag, pair)]
             axb.plot(Dgrid * 1e9, ch, color="#d95f02", lw=lw, ls=ls, label=f"chan2001, {pair}")
-            axb.plot(Dgrid * 1e9, va, color="#1f78b4", lw=lw, ls=ls, label=f"S&P/Alam, {pair}")
+            # axb.plot(Dgrid * 1e9, va, color="#1f78b4", lw=lw, ls=ls, label=f"S&P/Alam, {pair}")
             axb.plot(Dgrid * 1e9, vb, color="#33a02c", lw=lw, ls=ls,
                      label=f"S&P/Alam, best A = {best['S&P/Alam']:.1e} J, {pair}")
         axb.axhline(1.0, color="0.7", lw=0.8)
         axb.set_xscale("log")
         axb.set_xlabel("Diameter D [nm]")
         axb.set_ylabel("K / K(own hard spheres)")
-        axb.set_title(f"(b) A = 6.4e-20 J unless noted, {int(T)} K, {P/100:.0f} hPa")
+        axb.set_title(f"(b) {int(T)} K, {P/100:.0f} hPa")
         axb.legend(fontsize=7)
 
     axc = fig.add_subplot(gs[2, 0])
@@ -263,14 +263,14 @@ def main():
     axc.legend(fontsize=7)
 
     axd = fig.add_subplot(gs[2, 1])
-    for name, c_ in (("chan2001", "#d95f02"), ("S&P/Alam", "#1f78b4")):
+    for name, c_ in (("chan2001", "#d95f02"), ("S&P/Alam", "#33a02c")):
         axd.plot(A_grid, chi[name], color=c_, lw=2, label=name)
     axd.axvline(HAMAKER_H2SO4, color="0.5", lw=0.8, ls=":", label="A = 6.4e-20 J")
     axd.axhline(chi_hs, color="0.4", lw=1, ls="-.", label="Fuchs hard sphere")
     axd.set_xscale("log"); axd.set_yscale("log")
     axd.set_xlabel("Hamaker constant A [J]")
     axd.set_ylabel("chi$^2$/N vs Fig. 5 data")
-    axd.set_title("(d) Fit of A to the Fig. 5 data")
+    axd.set_title("(d) Fit of A to the Chan & Mozurkewich  data")
     axd.legend(fontsize=8)
 
     png = os.path.join(OUT_DIR, "coag_vdw_alam.png")
