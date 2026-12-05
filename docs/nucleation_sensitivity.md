@@ -380,6 +380,45 @@ The table and figures also include N(3–10.65 nm) (`linearity_summary.md`).
 
 **Why N(>12 nm) is convex:** more H₂SO₄ pushes more particles past 12 nm within 48 h, while less H₂SO₄ cannot push the count below the background.
 
+## Ion-pair production rate q (`fion`): does ×100 / ×0.01 on J cover it? (2026-12-04)
+
+Question: `fn_scale` multiplies the total J, but q enters only the two ion-induced Dunne 2016 channels (J_ion ∝ q^0.5 uncapped). How much does a realistic q uncertainty move J, against the ×100 / ×0.01 band? Code: `sensitivities/dunne_nuc/{crii_ion_production,ion_sensitivity,ion_box}.py`. The library is unchanged.
+
+**Basis of `fion`.** `fion` is pairs per cm³ of AMBIENT air (`ionc = sqrt(q/α)`, α from local T and ambient `Mair = P/kT`). No "standard conditions" enter. Cosmic-ray tables are per gram of air, so q = (ion pairs g⁻¹ s⁻¹) × ambient air mass density. Dunne et al. 2016 never state their basis; ambient CRII q reproduces their SM Fig. S12 ranges (tropics 8–14 km ~10, high latitudes 20–50, read off the colour bar), which is the evidence it is ambient there too. The repo defaults `FION = 10` (`stratosphere_setup.md`) and ~30 (HiLa below) were not audited for basis.
+
+**q from CRAC:CRII** (Usoskin & Kovaltsov 2006; Usoskin, Kovaltsov & Mironova 2010 tables, not the 2024 v3; depth 1033 g/cm² ↔ 101325 Pa, linear in cutoff Pc and modulation φ, log in depth). Ambient q [cm⁻³ s⁻¹] over Pc 0.1–15 GV (polar to tropics) and φ 271–1233 MV (2009 minimum to 1990 maximum): 13 km 11.4–44.3; 15 km 10.1–46.5; 17 km 7.5–42.5; 20 km 3.7–28.6; 23 km 1.7–18.5; 25 km 1.0–13.8; 30 km 0.27–6.4 (`crii_q.json`; Pc and φ chosen here, Dunne used IGRF cutoffs and monthly φ). q falls 10–150× from 15 to 30 km, so `fion` has to be set per altitude; that is a larger effect than the latitude / solar-cycle spread at one altitude.
+
+**Rate level** (`ion_sensitivity.py`: `dunne_nucleation_rate` over AFGL tropical 13–25 km plus ISA 30 km, H₂SO₄ 1e5–1e8, NH₃ 0 and 100 pptv, Tables S1 and S2). The library has no limit J_ion ≤ q (Dunne's ion balance with nucleation as the only sink), so the script applies it afterwards (`apply_cap`; stable form n = 2q/(√(X²+4αq)+X)); results are shown with and without it.
+- The CRII q range moves J by about 0.36–2.1× (NH₃ = 0), ≈ 1× (S1, 100 pptv NH₃) and 0.54–1.6× (S2, 100 pptv NH₃): far inside ×100 / ×0.01. q = 0 gives 0.0025–0.5× and q × 100 up to ~10× (uncapped) or ~19× (capped, NH₃ = 0, 25–30 km).
+- The cap matters only where the uncapped J_ion exceeds q (H₂SO₄ ≳ 1e7); there it makes ions negligible. The ratios inside the CRII range are essentially unchanged by the cap (≈ 0.4–2).
+- Larger uncertainties than q: the S1/S2 choice (S1/S2 total J 0.004–5 at NH₃ = 0), altitude (via q and T), and H₂SO₄ and NH₃ (neutral ternary channel). The grid spans ~17 decades of J (1e-8 at 30 km, 1e5 H₂SO₄, NH₃ = 0, q = 0, to 2.6e9 at 17 km, 1e8 H₂SO₄, 100 pptv NH₃), set almost entirely by those, not by q; the top corner is outside the Dunne fit's validated range.
+- At 210 K / 55 hPa, NH₃ = 0, q = 30 (S1 capped): J / J(q = 30) is 0.09–0.18 at q = 0.3–0 (H₂SO₄ 1e5), 0.4–0.6 at q = 3, 1.2 at q = 45, 1.75 at q = 100, 9 at q × 100; ion fraction of J at q = 30 is 0.91 (1e5), 0.74 (1e6), 0.34 (1e7), 1e-4 (1e8). With S2 the ion channel is much stronger (J 70× higher at 1e5, 4× lower at q = 0).
+
+**Box model at the 20 km reference state** (`ion_box.py`): 210 K, 55 hPa, RH 3 %, SO₂ 20 pptv held, NH₃ 0, Table S1, no cap, J = mean `diag.j_nuc` per 60 s interval. H₂SO₄ is computed, not assumed: the AAAR driver's MCM chemistry with TUV-x photolysis (equinox, lon 0, lat 0), condensation and nucleation. Nothing in the gas chemistry depends on q (SO₂, O₃, CH₄, CO held; no heterogeneous chemistry), so the chemistry runs once for 3 days (2.9 h of run time) and records the H₂SO₄ formed per interval; seven aerosol-only replays (`aerosol_outer_step`, the driver's own call) then differ only in `fion` (11 s each). The replay equals the full driver at q = 30 to every printed digit over the first 2 h (`--check`).
+
+| q | daily-mean J [cm⁻³ s⁻¹] | J / J(q = 30) | noon J | noon H₂SO₄ [cm⁻³] |
+|---|---|---|---|---|
+| 0 | 4.1e-4 | 0.23 | 3.8e-4 | 5.70e5 |
+| 3 | 8.5e-4 | 0.47 | 8.3e-4 | 5.69e5 |
+| 10 | 1.2e-3 | 0.68 | 1.2e-3 | 5.69e5 |
+| 30 | 1.8e-3 | 1 | 1.8e-3 | 5.69e5 |
+| 45 | 2.1e-3 | 1.17 | 2.1e-3 | 5.68e5 |
+| 100 | 2.9e-3 | 1.63 | 3.0e-3 | 5.68e5 |
+| 3000 (×100) | 1.3e-2 | 7.3 | 1.4e-2 | 5.59e5 |
+
+Day 3 of the run; OH peaks near 2.7e6 cm⁻³, mean H₂SO₄ production 14.8 cm⁻³ s⁻¹, CS ≈ 3.0e-5 s⁻¹. H₂SO₄ barely depends on q (nucleation does not draw it down) and J is ~1e-3, far below q, so the cap would not bind. This agrees with the rate-level table at H₂SO₄ ≈ 5e5 (0.23 vs 0.09–0.26 at q = 0, 7.3 vs 7.6–9.2 at ×100). J ≈ q^0.5, so ×100 on J would need ×1e4 on q. q = 30 is at the TOP of the CRII range at 20 km (3.7–28.6), so over that range the ratio to q = 30 is about 0.5–1.
+
+**Caveats.** Rate / single-box level; q is one scalar per cell and there is no ion sink onto aerosol (recombination only, so n is an upper bound); the cap is study-level only (not in the library); the TUV-x J is the default TUV-x atmosphere at 20 km (the library reads 0 km, patched in the script only) and not tuned to this state; O₃ 5 ppmv, CH₄ 1.7 ppmv, CO 40 ppb are assumed inputs and OH and H₂SO₄ follow directly from them; the 10 cm⁻³ / 120 nm seed sets CS; day 3 is not a closed cycle (daily-mean J rose 14 % from day 2 to day 3; the ratios barely move); solar proton events are outside the test; the CRII tables are the 2006/2010 versions and the Fig. S12 values were read from a colour bar.
+
+**Reproduce** (outputs are git-ignored, `sensitivities/dunne_nuc/results/`):
+```
+python -m sensitivities.dunne_nuc.crii_ion_production --tables DIR   # rewrites crii_q.json
+python -m sensitivities.dunne_nuc.ion_sensitivity [--smoke | --plot-only]
+# box model: TUVX_JAX_ROOT set, PYTHONPATH=<tuvx-jax checkout>, netCDF4 installed
+python -m sensitivities.dunne_nuc.ion_box --chemistry --days 3
+python -m sensitivities.dunne_nuc.ion_box --check --replay
+```
+
 ## Planned: HiLa (high-latitude lowermost stratosphere) scenario
 
 Target: 13 km at 60°S with 1–100 ppmv SO₂ (a fresh injection plume). Noted 2026-11-04; not implemented.

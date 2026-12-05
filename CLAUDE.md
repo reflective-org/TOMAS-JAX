@@ -139,6 +139,9 @@ sensitivities/dunne_nuc/
   common.py                   — Study settings (STRAT, TROPICAL_AFGL, NUC_PARAMS), lognormal_state, make_runner, make_prescribed_j_runner
   run_map.py                  — Phase 2 T × SO2 map (dt_for, directions; --resolved-dt, --gas-substep adaptive, --smoke)
   sabre_bins.py               — SABRE size channels and NMASS cumulative counts
+  crii_ion_production.py, crii_q.json — ambient ion-pair production q [cm⁻³ s⁻¹] from the CRAC:CRII tables (13–30 km, polar–tropics, solar min–max); `fion` is per cm³ of AMBIENT air
+  ion_sensitivity.py          — rate-level J response to q (Dunne S1/S2, with and without the study-level J_ion ≤ q cap); `docs/nucleation_sensitivity.md`
+  ion_box.py                  — 20 km reference box: TUV-x chemistry once, aerosol replays per q (needs TUVX_JAX_ROOT, netCDF4)
   (other phase scripts, prescribed_j.py, ppm_tangent_stability.py and the plot_gas_substep_* figures are on the `dlm` branch)
 
 tomas_fortran/
