@@ -142,7 +142,10 @@ sensitivities/dunne_nuc/
                                 vmap_over_devices (forward batches split over 6 virtual CPU devices, set in phase3_scenarios.py;
                                 jacfwd stays on one device, it already uses several threads)
   phase0_warmup.py            — Phase 0: grad/jacfwd checks vs analytic + FD (rate level, then 1 h full model)
-  sabre_bins.py               — SABRE (Lyu et al. 2026) dry dN/dlogDp rebinning + NMASS cumulative channels (differentiable)
+  sabre_bins.py               — SABRE (Lyu et al. 2026) dry dN/dlogDp rebinning + NMASS channels (sharp cutoffs or the Fig. S19 counting-efficiency kernels, data/nmass_kernel_s19.npz); edges 3 nm*10^((i-0.5)/20) (first edge 2.83 nm, 63 bins to 4.0 um; results saved before 2026-11-30 are on 3.0 nm edges); optional organic density in the sizing (differentiable)
+  sabre_obs.py                — Reader for the SABRE WB-57 files in obs_SABRE/ (git-ignored; Aerosol/Cloud/Met/Gas/Radiation/Airmass/Forecast): per-flight merge onto the 75 s or 30 s AMP windows, unit fixes (AMP altitude is 10 m units, lat/lon 1e-5 deg), STP -> ambient, per-file missing codes; RAQMS is a model, not a measurement
+  obs_plume.py                — 0314 plume case: sulfur budget (budget_p) and J/P fits over the assumed plume age and organic fraction (fit_plume, plot) plus multi-start grids (fit_multistart, --multistart)
+  plot_plume.py               — Figures for the 0314 plume: flight diagnostics around the plume (number, SO2, N2O, O3, CAPS, BC) and the final cost of every multi-start fit (reads results/inverse_j/plume_ms_*.npz)
   phase1_sabre_check.py       — Phase 1: SABRE-binned output and its coefficient Jacobian, 40/80 bins
   run_map.py                  — Phase 2: T × SO2 map, hourly SABRE Jacobian, published-uncertainty directions, Dunne Table S2 run;
                                 --resolved-dt: dt per SO2 (60 s clamps the gas at ≥1 ppmv and zeroes the sensitivity)
@@ -150,7 +153,7 @@ sensitivities/dunne_nuc/
   phase3_scenarios.py         — Phase 3: dt ladder, full Jacobian 40/80 bins, regression-FD check (9-point stencil)
   phase4_linearity.py         — Phase 4: ±1/±2 published-direction runs vs linear AD prediction
   prescribed_j.py             — d ln N / d ln J for a prescribed J over J_ref×10^(±1) × SO2 (J_ref from the Phase 2 map), AD + FD check
-  inverse_j.py                — Inverse model: fit hourly J and H2SO4 production P (SO2 -> H2SO4 rate, OH bypassed) to SABRE NMASS + dN/dlogDp; LM on the jacfwd Jacobian, twin experiments (--twin, --suite, --checks, --smoke)
+  inverse_j.py                — Inverse model: fit hourly J and H2SO4 production P (SO2 -> H2SO4 rate, OH bypassed) to SABRE NMASS + dN/dlogDp; LM on the jacfwd Jacobian, twin experiments (--twin, --suite, --checks, --smoke) and real flight segments (--obs YYYYMMDD --obs-hours T0 T1; stratosphere screen of Lyu et al. 2026, STP comparison, 59-bin data grid, NMASS channels + 80 nm-1 um bins by default, initial state from the first samples)
   plot_inverse_j.py           — Figures for the inverse-model twin suite (recovery, identifiability, OH bias, J above the ceiling)
   results/                    — Outputs (NPZ, figures); results/rho1350/ = runs before the 2026-11-04 density change; results/orgfrac0.1/ = runs before the 2026-11-05 org_frac = 0 change
 
@@ -186,6 +189,7 @@ docs/
   gas_substep.md              — Adaptive H2SO4 sub-steps (criterion, coagulation intervals, validation) and reverse-mode AD (bounded loops)
   prescribed_j.md             — Response of N to a prescribed nucleation rate; H2SO4 ceiling on J; PPM tangent instability
   inverse_j.md                — Inverse model for J and P: parameterisation, cost, twin-experiment results, limitations
+  inverse_j_plan.md           — Original design plan and pass criteria for the inverse model (historical; results in inverse_j.md)
   so2_chemistry.md            — SO2+OH chemistry (Sun et al. 2022), validation, usage
   dilution.md                 — Dilution/entrainment algorithm, parameters, usage
   water_uptake.md             — Water uptake schemes (bisulfate fit, Tabazadeh), water_every_process, assumptions
