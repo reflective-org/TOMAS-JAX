@@ -103,7 +103,7 @@ Cluster density and composition, sparse-bin density, water uptake, SABRE sizing 
 ### SABRE output operator (Phase 1, `sabre_bins.py`)
 
 **What it computes.** SABRE 2023 measurements (Lyu et al. 2026, *Science*, doi:10.1126/science.adw8939):
-- `rebin_to_sabre` gives dry dN/dlogDp on 63 log bins (20 per decade from 3 nm to 4.24 µm). It is linear in Nk and differentiable.
+- `rebin_to_sabre` gives dry dN/dlogDp on 63 log bins (20 per decade; 3 nm to 4.24 µm until 2026-11-30, then the first edge moved to 2.83 nm and the top to 4.0 µm to match the SABRE files, see `docs/inverse_j.md`; N(3–10.65 nm) below is the old channel, now N(2.8–10 nm)). It is linear in Nk and differentiable.
 - `nmass_cumulative` gives the NMASS channels N(Dp > 3, 8, 12, 27, 53 nm).
 - `SABRE_NUMBER_REL_ERR = 0.08`.
 

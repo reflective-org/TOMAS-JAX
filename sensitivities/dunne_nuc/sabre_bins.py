@@ -12,13 +12,21 @@ size distributions" (references/sabre/):
   - Inversion uncertainty in number: standard relative error < 8%,
     relative bias < +16% (Table S2).
 
-ASSUMPTION: the paper does not list exact bin edges. SABRE_EDGES_M starts
-at 3 nm and steps 10^(1/20) (63 bins, top edge 4.24 um). Replace with the
-edges from the SABRE data files when available; every function takes
-``edges`` explicitly.
+Bin edges (2026-11-30). The paper gives no edge list. The SABRE AMP files name
+the first bin by its centre, 3.0 nm, and SuppMat Fig. S19 draws the inversion
+kernels at exactly 3.0 * 10^(i/20) nm (58 points per curve plus the first), so
+the edges are 3 nm * 10^((i - 0.5)/20): first edge 2.83 nm, 63 bins to 4.0 um
+(the paper's "0.003 to ~4.0 um"), the 12th edge at 10.0 nm. The files carry
+the first 59 bins (to 2.52 um; CMASS reports up to 2.3 um). Before this date
+the first edge was 3.0 nm (half a bin, 0.025 dex, too high; top edge 4.24 um).
+Results saved before then are on the old edges. sabre_obs.EDGES_M is the same
+grid.
 
-NMASS channels are modelled as sharp cutoffs. The real channels have
-smooth counting-efficiency curves (SuppMat Fig. S19).
+NMASS channels. ``nmass_cumulative`` models them as sharp cutoffs at 3, 8, 12,
+27 and 53 nm. The real counting efficiencies (Fig. S19, extracted to
+data/nmass_kernel_s19.npz) are gradual: the 50 % points are 8.5, 8.5, 13.4, 26.7
+and 53.3 nm on the bin-centre grid, and the "3 nm" channel counts 3 % at 3 nm and
+29 % at 5 nm. ``nmass_from_dndlog`` applies the kernels to dN/dlogDp.
 
 All functions are pure JAX, linear in Nk, and differentiable w.r.t. Nk
 and Mk.
@@ -29,24 +37,31 @@ import jax.numpy as jnp
 from tomas_jax.core.config import SRTSO4, SRTNH4, SRTH2O, SRTORG1, SRTORGLAST, PI
 from tomas_jax.physics.density import calc_density
 from tomas_jax.physics.radiative_forcing import h2so4_solution_density
+from . import sabre_obs
 
 SABRE_BINS_PER_DECADE = 20
-SABRE_EDGES_M = 3e-9 * 10.0 ** (np.arange(64) / SABRE_BINS_PER_DECADE)
+SABRE_EDGES_M = 3e-9 * 10.0 ** ((np.arange(64) - 0.5) / SABRE_BINS_PER_DECADE)
 SABRE_MID_M = np.sqrt(SABRE_EDGES_M[:-1] * SABRE_EDGES_M[1:])
 NMASS_CUTOFFS_M = np.array([3.0, 8.0, 12.0, 27.0, 53.0]) * 1e-9
 SABRE_NUMBER_REL_ERR = 0.08
 
-# Nucleation-mode number N(3-10.65 nm): the first 11 SABRE bins (10.65 nm is
-# the SABRE edge nearest 10 nm). Post-processed from dN/dlogDp, so it needs no
-# rerun; add_nuc_mode_channel appends it after the NMASS channels.
+# Nucleation-mode number N(2.8-10 nm): the first 11 SABRE bins (their 12th edge
+# is 10.04 nm; it was 3-10.65 nm on the pre-2026-11-30 edges). Post-processed
+# from dN/dlogDp, so it needs no rerun; add_nuc_mode_channel appends it after
+# the NMASS channels.
 NUC_MODE_EDGES_M = (SABRE_EDGES_M[0], SABRE_EDGES_M[11])
 NUC_MODE_CH = len(NMASS_CUTOFFS_M)
-NUC_MODE_LABEL = '3-10.65 nm'
+NUC_MODE_LABEL = '2.8-10 nm'
 RHO_WATER = 1000.0  # kg/m3
 
 
-def dry_density(Mk):
+def dry_density(Mk, rho_org=None):
     """Per-bin dry particle density [kg/m3] from composition.
+
+    rho_org (kg/m3, default None): density of the organic mass (SRTORG1..SRTORGLAST).
+    None keeps the model convention, organics lumped with sulfate. A number makes
+    NH4-free bins a volume mixture of acid (CRC H2SO4) and organics; bins with NH4
+    still use calc_density (organics lumped).
 
     NH4-free bins (stratospheric sulfate): pure H2SO4 from the CRC table
     (h2so4_solution_density at 100 wt%, 1836 kg/m3). calc_density would give
@@ -70,30 +85,33 @@ def dry_density(Mk):
     rho_nh4 = calc_density(frac.at[:, SRTH2O].set(protons))
 
     rho_acid = h2so4_solution_density(100.0)
+    if rho_org is not None:
+        f_org = jnp.sum(frac[:, SRTORG1:SRTORGLAST + 1], axis=1)
+        rho_acid = 1.0 / ((1.0 - f_org) / rho_acid + f_org / rho_org)
     return jnp.where(frac[:, SRTNH4] > 0.0, rho_nh4, rho_acid)
 
 
-def model_bin_diameters(Mk, xk, water_frac=0.0):
+def model_bin_diameters(Mk, xk, water_frac=0.0, rho_org=None):
     """Lower/upper Dp [m] of each model bin.
 
     Uses dry mass edges xk and dry density. water_frac > 0 adds that mass
     fraction of water (volume-additive), to test the residual water left
     in SABRE's heated sample.
     """
-    rho = dry_density(Mk)
+    rho = dry_density(Mk, rho_org)
     grow = (1.0 + water_frac / (1.0 - water_frac) * rho / RHO_WATER) ** (1.0 / 3.0)
     d_lo = (6.0 * xk[:-1] / (PI * rho)) ** (1.0 / 3.0) * grow
     d_hi = (6.0 * xk[1:] / (PI * rho)) ** (1.0 / 3.0) * grow
     return d_lo, d_hi
 
 
-def rebin_to_sabre(Nk, Mk, xk, boxvol, edges=SABRE_EDGES_M, water_frac=0.0):
+def rebin_to_sabre(Nk, Mk, xk, boxvol, edges=SABRE_EDGES_M, water_frac=0.0, rho_org=None):
     """dN/dlogDp [cm-3] on the SABRE bins.
 
     Number is spread uniformly in log Dp within each model bin, and the
     overlap fraction with each SABRE bin is summed.
     """
-    d_lo, d_hi = model_bin_diameters(Mk, xk, water_frac)
+    d_lo, d_hi = model_bin_diameters(Mk, xk, water_frac, rho_org)
     lo, hi = jnp.log(d_lo)[:, None], jnp.log(d_hi)[:, None]
     e = jnp.log(jnp.asarray(edges))
     overlap = jnp.clip(jnp.minimum(hi, e[None, 1:]) - jnp.maximum(lo, e[None, :-1]),
@@ -102,13 +120,27 @@ def rebin_to_sabre(Nk, Mk, xk, boxvol, edges=SABRE_EDGES_M, water_frac=0.0):
     return N / jnp.diff(jnp.log10(jnp.asarray(edges)))
 
 
-def nmass_cumulative(Nk, Mk, xk, boxvol, cutoffs=NMASS_CUTOFFS_M, water_frac=0.0):
+def nmass_cumulative(Nk, Mk, xk, boxvol, cutoffs=NMASS_CUTOFFS_M, water_frac=0.0, rho_org=None):
     """N(Dp > cutoff) [cm-3] for each NMASS channel (sharp cutoffs)."""
-    d_lo, d_hi = model_bin_diameters(Mk, xk, water_frac)
+    d_lo, d_hi = model_bin_diameters(Mk, xk, water_frac, rho_org)
     lo, hi = jnp.log(d_lo)[:, None], jnp.log(d_hi)[:, None]
     c = jnp.log(jnp.asarray(cutoffs))[None, :]
     above = jnp.clip((hi - c) / (hi - lo), 0.0, 1.0)
     return (Nk / boxvol) @ above
+
+
+def nmass_from_dndlog(dndlog, kernel=None):
+    """NMASS channel concentrations [cm-3] from dN/dlogDp on the SABRE bins.
+
+    N_ch = sum_i eff_ch(D_i) * dN/dlogDp_i * dlog10 (0.05), with the Fig. S19
+    counting efficiencies (``sabre_obs.NMASS_KERNEL`` unless ``kernel`` is given,
+    shape (5, nbins)). Bins beyond the kernel (the model's top 4 SABRE bins, above
+    2.52 um) count 0. Linear in dndlog; shape (..., nbins) -> (..., 5).
+    """
+    k = sabre_obs.NMASS_KERNEL if kernel is None else np.asarray(kernel)
+    nb = dndlog.shape[-1]
+    k = np.concatenate([k, np.zeros((k.shape[0], max(nb - k.shape[1], 0)))], axis=1)[:, :nb]
+    return jnp.asarray(dndlog) @ jnp.asarray(k.T) / SABRE_BINS_PER_DECADE
 
 
 def n_range(dndlog, lo, hi, edges=SABRE_EDGES_M, axis=-1):

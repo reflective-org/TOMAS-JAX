@@ -16,6 +16,9 @@ logs/
 *.exe
 *.mod
 
+# SABRE flight data (large; kept local)
+obs_SABRE/
+
 # Benchmark output data (large, regeneratable)
 benchmarks/fortran/output/
 benchmarks/results/
