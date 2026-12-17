@@ -19,6 +19,7 @@ Usage::
     python -m sensitivities.dunne_nuc.inverse_j --twin --so2 100 --obs-set both
     python -m sensitivities.dunne_nuc.inverse_j --checks      # items 5 and 6
     python -m sensitivities.dunne_nuc.inverse_j --suite       # twin suite 1-4
+    python -m sensitivities.dunne_nuc.inverse_j --obs 20230314 --obs-hours 22 25 --oh-prior raqms
 """
 import os
 import time
@@ -29,8 +30,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from tomas_jax.core.config import (ICOMP_NODIAG, SRTSO4, SRTSO2, MW_H2SO4,
-                                   MW_SO2, AVOGADRO)
+from tomas_jax.core.config import (ICOMP, ICOMP_NODIAG, SRTSO4, SRTSO2, SRTORG_NUC,
+                                   MW_H2SO4, MW_SO2, AVOGADRO)
 from tomas_jax.core.mnfix_jax import mnfix_jax
 from tomas_jax.physics import nucleation as nuc
 from tomas_jax.physics.so2_chemistry import calc_k1_so2_oh
@@ -39,8 +40,9 @@ from .common import (STRAT, BOXVOL, OH_CONC, DT, NUC_PARAMS, SPARSE_DENSITY,
                      WATER_SCHEME, lognormal_state, make_runner,
                      make_prescribed_j_runner, insert_clusters, ppbv_to_molec)
 from .run_map import GRIDS, dt_for
-from .sabre_bins import (rebin_to_sabre, nmass_cumulative, SABRE_EDGES_M,
-                         SABRE_NUMBER_REL_ERR)
+from .sabre_bins import (rebin_to_sabre, nmass_cumulative, nmass_from_dndlog,
+                         model_bin_diameters, SABRE_EDGES_M, SABRE_NUMBER_REL_ERR)
+from . import sabre_obs
 
 RESULTS = os.path.join(os.path.dirname(__file__), 'results')
 OUTDIR = os.path.join(RESULTS, 'inverse_j')
@@ -74,7 +76,8 @@ def make_inverse_runner(xk, nsteps, window_steps, obs_steps=None, cond=STRAT,
                         max_nuc_substeps=20, max_nucleation_frac=0.5,
                         sparse_density=SPARSE_DENSITY, water_scheme=WATER_SCHEME,
                         params=NUC_PARAMS, fion=10.0, ppm_tangent='frozen_shape',
-                        return_state=False):
+                        return_state=False, edges=SABRE_EDGES_M, org_frac=None, rho_org=None,
+                        nmass_kernel=False):
     """Build run(theta, Nk, Mk, Gc) -> (ys, aux) [+ final (Nk, Mk, Gc) if return_state].
 
     theta = concat(lnJ[W], lnP[W]) for p_mode='fit', lnJ[W] for 'oh'
@@ -82,12 +85,30 @@ def make_inverse_runner(xk, nsteps, window_steps, obs_steps=None, cond=STRAT,
     default window_steps), dict(dndlog, nmass). aux: per window, dict(so2_start,
     so2_end, h2so4, J_scheme, frac_clamp, frac_so2_clamp, max_sub) with
     so2_* [molec cm-3] and h2so4 [molec cm-3] means over the window.
+    edges: dN/dlogDp bin edges [m] (default the 63 model SABRE bins; the 59 of
+    the real data are sabre_obs.EDGES_M).
+
+    org_frac: organic mass fraction of the inserted clusters (None = params.org_frac,
+    0 in NUC_PARAMS). The cluster keeps its total mass (xk[0]); sulfate is
+    (1 - org_frac) of it, so a cluster takes 28 (1 - org_frac) H2SO4 from the gas and
+    the organic part is created with no vapour source and no depletion. rho_org
+    [kg/m3] (None = organics lumped with sulfate, as the library does): dry density
+    of the organic mass in the SABRE sizing, and the dynamics density becomes the
+    volume mixture of sparse_density and rho_org at org_frac (every particle is
+    taken to have that composition).
+    nmass_kernel: NMASS channels from the Fig. S19 counting efficiencies
+    (nmass_from_dndlog) instead of sharp cutoffs; needs edges with 59 or 63 bins.
     """
     obs_steps = obs_steps or window_steps
     if nsteps % window_steps or window_steps % obs_steps:
         raise ValueError("nsteps, window_steps, obs_steps must nest")
     W, nobs = nsteps // window_steps, window_steps // obs_steps
     temp, pres, rh, alpha = (cond[k] for k in ('temp', 'pres', 'rh', 'alpha'))
+    if org_frac is not None:
+        params = params._replace(org_frac=org_frac)
+    if rho_org is not None:
+        f_o = params.org_frac
+        sparse_density = 1.0 / ((1.0 - f_o) / sparse_density + f_o / rho_org)
     chem = make_step(['so2_chemistry'], jit=False)
     rest = make_step(['coagulation', 'condensation'], cond_method='ppm_jit',
                      sparse_density=sparse_density, water_scheme=water_scheme,
@@ -134,9 +155,10 @@ def make_inverse_runner(xk, nsteps, window_steps, obs_steps=None, cond=STRAT,
                 c, d = jax.lax.scan(lambda cc, __: step(cc, J, P), c, None,
                                     length=obs_steps)
                 Nk, Mk, _g = c
-                y = dict(dndlog=rebin_to_sabre(Nk, Mk, xk, boxvol),
-                         nmass=nmass_cumulative(Nk, Mk, xk, boxvol))
-                return c, (y, d)
+                dnd = rebin_to_sabre(Nk, Mk, xk, boxvol, edges=edges, rho_org=rho_org)
+                nm = (nmass_from_dndlog(dnd) if nmass_kernel
+                      else nmass_cumulative(Nk, Mk, xk, boxvol, rho_org=rho_org))
+                return c, (dict(dndlog=dnd, nmass=nm), d)
 
             c, (ys, d) = jax.lax.scan(obs, carry, None, length=nobs)
             aux = dict(so2_start=so2_start,
@@ -208,13 +230,18 @@ def add_noise(y, rng, rel=SABRE_NUMBER_REL_ERR):
 
 # ------------------------------------------------------------------------ cost
 
-def obs_selection(obs_set, sabre_range_nm=None):
-    """Index arrays into nmass (5) and dndlog (63) for an observation set."""
+def obs_selection(obs_set, sabre_range_nm=None, edges=SABRE_EDGES_M, tol=1e-9):
+    """Index arrays into nmass (5) and dndlog (len(edges) - 1) for an observation set.
+
+    A bin is in sabre_range_nm when both its edges lie within it (relative
+    tolerance tol; the real-data grid is half a bin off the model's, so use ~0.03).
+    """
+    edges = np.asarray(edges)
     nm = np.arange(5) if obs_set in ('nmass', 'both') else np.array([], int)
-    sb = np.arange(len(SABRE_EDGES_M) - 1)
+    sb = np.arange(len(edges) - 1)
     if sabre_range_nm is not None:
         lo, hi = (x * 1e-9 for x in sabre_range_nm)
-        sb = sb[(SABRE_EDGES_M[:-1] >= lo * (1 - 1e-9)) & (SABRE_EDGES_M[1:] <= hi * (1 + 1e-9))]
+        sb = sb[(edges[:-1] >= lo * (1 - tol)) & (edges[1:] <= hi * (1 + tol))]
     if obs_set not in ('sabre', 'both'):
         sb = np.array([], int)
     if len(nm) + len(sb) == 0:
@@ -224,23 +251,35 @@ def obs_selection(obs_set, sabre_range_nm=None):
 
 def make_cost(run, Nk0, Mk0, Gc0, y_obs, sel, k1_oh, sigma_j=1.5, sigma_p=0.5,
               sigma_smooth=1.0, lnJ_prior=0.0, floor=COUNT_FLOOR,
-              rel=SABRE_NUMBER_REL_ERR):
+              rel=SABRE_NUMBER_REL_ERR, y_scale=None, valid=None):
     """f(theta) -> (r, (r, aux)); r = stacked weighted residuals.
 
     sigma_* in decades (sigma_p, sigma_smooth also decades). k1_oh [s-1] is
     k1 * [OH]; P_prior[w] = k1_oh * SO2 at window start.
+
+    Real data: rel may be a dict {'nmass', 'dndlog'} of per-observation relative
+    errors (shape of y_obs); y_scale multiplies the model output before the
+    comparison (ambient -> STP); valid is a dict of 0/1 masks, with y_obs finite
+    (0) where invalid. All three default to the twin behaviour.
     """
     W, pm = run.W, run.p_mode
     nm, sb = sel
-    yo = {'nmass': jnp.asarray(y_obs['nmass'])[:, nm],
-          'dndlog': jnp.asarray(y_obs['dndlog'])[:, sb]}
-    sig = {k: jnp.sqrt(rel ** 2 + (floor / (v + floor)) ** 2) for k, v in yo.items()}
+    idx = {'nmass': nm, 'dndlog': sb}
+    pick = lambda a, k: jnp.asarray(a)[:, idx[k]] if np.ndim(a) else a
+    yo = {k: pick(y_obs[k], k) for k in idx}
+    rel_k = rel if isinstance(rel, dict) else dict.fromkeys(idx, rel)
+    sig = {k: jnp.sqrt(pick(rel_k[k], k) ** 2 + (floor / (v + floor)) ** 2)
+           for k, v in yo.items()}
 
     def f(theta):
         ys, aux = run(theta, Nk0, Mk0, Gc0)
-        ym = {'nmass': ys['nmass'][:, nm], 'dndlog': ys['dndlog'][:, sb]}
-        r = [((jnp.log(ym[k] + floor) - jnp.log(yo[k] + floor)) / sig[k]).ravel()
-             for k in ('nmass', 'dndlog')]
+        ym = {k: ys[k][:, idx[k]] for k in idx}
+        if y_scale is not None:
+            ym = {k: v * y_scale for k, v in ym.items()}
+        rk = {k: (jnp.log(ym[k] + floor) - jnp.log(yo[k] + floor)) / sig[k] for k in idx}
+        if valid is not None:
+            rk = {k: v * pick(valid[k], k) for k, v in rk.items()}
+        r = [rk[k].ravel() for k in ('nmass', 'dndlog')]
         lnJ = theta[:W]
         r.append((lnJ - lnJ_prior) / (sigma_j * LN10))
         r.append(jnp.diff(lnJ) / (sigma_smooth * LN10))
@@ -299,6 +338,249 @@ def posterior(jac, W, p_mode):
         out['sd_lnP'] = sd[W:2 * W]
         out['corr_JP'] = np.array([cov[w, W + w] / (sd[w] * sd[W + w]) for w in range(W)])
     return out
+
+
+# ------------------------------------------------------------------- real data
+
+def obs_segment(date, hours=None, bin_h=1.0, half_min=10.0, init_min=5.0,
+                min_samples=2, stratosphere=True, nmass_op='kernel', init_hours=None,
+                cond_hours=None, root=sabre_obs.OBS_DIR):
+    """One flight segment as the inversion's observations (see docs/inverse_j.md).
+
+    The box model has no transport, so the aircraft record is read as a time
+    series of one air mass: the first ``init_min`` minutes give the initial size
+    distribution, and observation k (k = 1..nobs) is the mean of the 75 s windows
+    within +-``half_min`` minutes of start + k * bin_h hours (at least
+    ``min_samples`` valid windows, else masked). Conditions are the segment means.
+
+    All concentrations stay at STP (the model output is converted to STP with the
+    segment-mean P and T, so altitude changes inside the segment cancel).
+    ``rep_*`` is the standard deviation of ln(y + floor) over the windows of a
+    bin: the representativeness error, not an instrument error.
+
+    stratosphere=True drops the windows the SABRE paper drops (Lyu et al. 2026,
+    SM M3): ambient pressure above the RAQMS tropopause, or altitude > 12 km with
+    H2O > 5.5 ppmv. n2o_sd is the spread of N2O (UCATS, interpolated) over the
+    segment: the paper bins by N2O in 10 ppbv steps, so a larger spread means
+    the segment is not one air mass.
+
+    nmass_op: 'kernel' (default) forms the five NMASS channels from the inverted
+    distribution with the Fig. S19 counting efficiencies, 'sharp' with cutoffs at
+    3, 8, 12, 27, 53 nm. The model side must use the same one (fit_obs does).
+
+    init_hours=(a, b): take the initial size distribution from these hours instead of
+    the first ``init_min`` minutes of the segment (e.g. the quiet air just before a
+    plume); cond_hours=(a, b): take T, P, RH, SO2, OH, jNO2 and the warning statistics
+    from these hours instead of the whole segment (e.g. the plume windows). Both are
+    still screened (stratosphere, valid windows). With either, a segment of two
+    windows is accepted.
+    """
+    f = sabre_obs.load_flight(date, root)
+    h = f['hours']
+    ts, te = hours if hours is not None else (h[0], h[-1])
+    sel = (h >= ts) & (h <= te) & ~f['no_met']
+    n_before = int(sel.sum())
+    if stratosphere:
+        sel &= f['stratosphere']
+    ok = ~f['no_met'] & (f['stratosphere'] if stratosphere else True)
+    inside = lambda hh: (h >= hh[0]) & (h <= hh[1])
+    cm = (ok & inside(cond_hours)) if cond_hours is not None else sel      # condition windows
+    if cm.sum() < (2 if (init_hours or cond_hours) else 4):
+        raise ValueError(f"{date}: only {int(sel.sum())} windows in {ts:.2f}-{te:.2f} h"
+                         f" ({n_before} before the stratosphere screen)")
+    nm_key = {'kernel': 'nmass_k_stp', 'sharp': 'nmass_stp'}[nmass_op]
+    good = np.isfinite(f['dndlog_stp']).all(1) & np.isfinite(f[nm_key]).all(1)
+    nobs = int((te - ts) / bin_h + 1e-9)
+    if nobs < 1:
+        raise ValueError(f"{date}: segment {ts:.2f}-{te:.2f} h is shorter than one bin ({bin_h} h)")
+    init = (ok & good & inside(init_hours)) if init_hours is not None else \
+        (sel & good & (h <= ts + init_min / 60.0))
+    if not init.any():
+        raise ValueError(f"{date}: no valid window in the first {init_min} min of the segment")
+    nbin, ncol = nobs, {'nmass': 5, 'dndlog': sabre_obs.N_BINS}
+    y = {k: np.zeros((nbin, n)) for k, n in ncol.items()}
+    rep = {k: np.zeros((nbin, n)) for k, n in ncol.items()}
+    valid = {k: np.zeros((nbin, n)) for k, n in ncol.items()}
+    nsamp = np.zeros(nbin, int)
+    src = {'nmass': f[nm_key], 'dndlog': f['dndlog_stp']}
+    for k in range(nbin):
+        m = sel & good & (np.abs(h - (ts + (k + 1) * bin_h)) <= half_min / 60.0)
+        nsamp[k] = m.sum()
+        if nsamp[k] < min_samples:
+            continue
+        for key, a in src.items():
+            y[key][k] = a[m].mean(0)
+            rep[key][k] = np.std(np.log(a[m] + COUNT_FLOOR), axis=0, ddof=1)
+            valid[key][k] = 1.0
+    if valid['nmass'].sum() == 0:
+        raise ValueError(f"{date}: no observation bin has >= {min_samples} valid windows")
+    so2 = float(np.nanmean(f['so2_pptv'][cm]))
+    rhw = float(np.nanmean(f['rhw'][cm])) / 100.0
+    oh_rq = float(np.nanmean(f['raqms']['oh_cm3'][cm])) if f['available']['raqms'] else np.nan
+    cond = dict(temp=float(np.nanmean(f['T_k'][cm])), pres=float(np.nanmean(f['P_hpa'][cm])) * 100.0,
+                rh=float(np.clip(rhw, 1e-3, 0.99)) if np.isfinite(rhw) else STRAT['rh'],
+                alpha=1.0)
+    return dict(date=date, t_start=ts, t_end=te, bin_h=bin_h, nobs=nobs, n_samples=nsamp,
+                nmass_op=nmass_op,
+                y=y, rep=rep, valid=valid, dndlog0=np.nanmean(f['dndlog_stp'][init], 0),
+                n_init=int(init.sum()), edges_m=f['edges_m'], cond=cond,
+                p_spread=float(np.nanstd(f['P_hpa'][cm]) / np.nanmean(f['P_hpa'][cm])),
+                strat_dropped=1.0 - int(sel.sum()) / max(n_before, 1),
+                n2o_ppb=float(np.nanmean(f['n2o_ppb'][cm])), n2o_sd=float(np.nanstd(f['n2o_ppb'][cm])),
+                so2_pptv=so2, oh_raqms=oh_rq, jno2=float(np.nanmean(f['jno2'][cm])),
+                cloud_frac=float(np.nanmean(f['cloud_frac'][cm])),
+                alt_km=float(np.nanmean(f['alt_m'][cm])) / 1e3, hours=h[sel],
+                n2o_init_ppb=float(np.nanmean(f['n2o_ppb'][init])),
+                so2_init_pptv=float(np.nanmean(f['so2_pptv'][init])))
+
+
+def state_from_obs(xk, dndlog_stp, edges_m, f_amb, so2_ppbv, cond, boxvol=BOXVOL,
+                   org_frac=0.0, rho_org=None):
+    """Model (Nk, Mk, Gc) from an observed dN/dlogDp [cm-3, STP] on edges_m.
+
+    Number of each model bin = the observed dN/dlogDp integrated over the bin's
+    dry-diameter range (uniform in log Dp inside an observed bin; the inverse of
+    rebin_to_sabre), converted to ambient with f_amb. Pure sulfate, as
+    lognormal_state. Observed bins cover 2.83 nm-2.5 um; the rest is empty (1e-3).
+    org_frac of the mass of every particle is organic (SRTORG_NUC slot; the paper's
+    tropospheric-mode particles are about 50 % organic, more at small sizes); with
+    rho_org the model bins' diameters follow the mixture density, as in the SABRE
+    operator.
+    """
+    xk = np.asarray(xk)
+    Mk1 = np.zeros((len(xk) - 1, ICOMP))
+    mid = np.sqrt(xk[:-1] * xk[1:])
+    Mk1[:, SRTSO4] = (1.0 - org_frac) * mid
+    Mk1[:, SRTORG_NUC] = org_frac * mid
+    d_lo, d_hi = (np.asarray(d) for d in model_bin_diameters(jnp.asarray(Mk1), jnp.asarray(xk),
+                                                             rho_org=rho_org))
+    le = np.log10(np.asarray(edges_m))
+    lo, hi = np.log10(d_lo)[:, None], np.log10(d_hi)[:, None]
+    ov = np.clip(np.minimum(hi, le[None, 1:]) - np.maximum(lo, le[None, :-1]), 0.0, None)
+    Nk = np.maximum(ov @ np.nan_to_num(dndlog_stp) * f_amb * boxvol, 1e-3)
+    Mk = Mk1 * Nk[:, None]
+    _, _, Gc = lognormal_state(xk, so2=ppbv_to_molec(so2_ppbv, cond['temp'], cond['pres']))
+    return jnp.array(Nk), jnp.array(Mk), Gc
+
+
+def fit_obs(obs, xk, window_h=1, obs_set='both', sabre_range_nm=(80.0, 1000.0), p_mode='fit',
+            sigma_j=1.5, sigma_p=0.5, sigma_smooth=1.0, oh_prior='default', dt=None,
+            rel_meas=SABRE_NUMBER_REL_ERR, so2_floor_pptv=0.5, maxit=40, org_frac=0.5,
+            rho_org=1300.0, j0=None, p0=None, j_prior=None, log=print):
+    """Fit hourly J and P to an obs_segment. oh_prior: 'default' (OH_CONC), 'raqms'
+    (segment-mean RAQMS OH, at least OH_RANGE[0]) or a number [cm-3].
+
+    Default observations: the five NMASS channels plus the dN/dlogDp bins of the
+    UHSAS range (80 nm-1 um). Below ~80 nm the inverted distribution is
+    constrained by only the five NMASS cumulative channels (3, 8, 12, 27, 53 nm;
+    Lyu et al. SM M3), so its fine bins there are interpolation, not 20 independent
+    numbers per decade; fitting them all would weight the same five numbers many times.
+
+    org_frac, rho_org: organic mass fraction of the initial particles and of the new
+    clusters (the paper's tropospheric-mode particles are about 50 % organic, > 60 %
+    at the smallest sizes; 1300 kg/m3 for the organics is an assumption, the paper
+    gives none). org_frac = 0 reproduces the pure-sulfate model. The J ceiling
+    becomes P / (28 (1 - org_frac)).
+
+    j0, p0 [cm-3 s-1]: starting values (j0 also centres the J prior unless j_prior is
+    given, which fixes the prior centre so starts can be varied alone); defaults are
+    N(>3 nm)/window and the OH-prior P. When the nucleation clamp is active at the
+    start the gradient is nearly flat, so a start near the answer may be needed.
+    """
+    cond = obs['cond']
+    so2_ppbv = max(obs['so2_pptv'], so2_floor_pptv) * 1e-3
+    if obs['so2_pptv'] < so2_floor_pptv:
+        log(f"  SO2 {obs['so2_pptv']:.2f} pptv is below the {so2_floor_pptv} pptv floor; using the floor")
+    dt = dt or dt_for(so2_ppbv)
+    steps_h = round(3600.0 / dt)
+    obs_steps = round(obs['bin_h'] * steps_h)
+    wsteps = round(window_h * steps_h)
+    nobs = obs['nobs'] - obs['nobs'] % round(window_h / obs['bin_h'])
+    if nobs < 1:
+        raise ValueError(f"window_h={window_h} is longer than the {obs['nobs']} observation bins")
+    run = make_inverse_runner(xk, nobs * obs_steps, wsteps, obs_steps=obs_steps, cond=cond,
+                              dt=dt, p_mode=p_mode, edges=obs['edges_m'], org_frac=org_frac,
+                              rho_org=rho_org if org_frac > 0 else None,
+                              nmass_kernel=obs['nmass_op'] == 'kernel')
+    W = run.W
+    f_amb = sabre_obs.stp_to_ambient(cond['pres'] / 100.0, cond['temp'])
+    state0 = state_from_obs(xk, obs['dndlog0'], obs['edges_m'], f_amb, so2_ppbv, cond,
+                            org_frac=org_frac, rho_org=rho_org if org_frac > 0 else None)
+    if oh_prior == 'default':
+        oh = OH_CONC
+    elif oh_prior == 'raqms':
+        oh = max(obs['oh_raqms'], OH_RANGE[0]) if np.isfinite(obs['oh_raqms']) else OH_CONC
+    else:
+        oh = float(oh_prior)
+    k1 = float(calc_k1_so2_oh(cond['temp'], cond['pres'], cond['rh']))
+    k1_oh = k1 * oh
+    sel = obs_selection(obs_set, sabre_range_nm, edges=obs['edges_m'],
+                        tol=0.03 if sabre_range_nm else 1e-9)
+    y_obs = {k: v[:nobs] for k, v in obs['y'].items()}
+    valid = {k: v[:nobs] for k, v in obs['valid'].items()}
+    rel = {k: np.sqrt(rel_meas ** 2 + np.minimum(r[:nobs], 1.0) ** 2) for k, r in obs['rep'].items()}
+    # starting J: new 3-10.65 nm-ish particles per window if all of N(>3 nm) were new
+    n_amb = float(np.mean(y_obs['nmass'][valid['nmass'][:, 0] > 0, 0])) * f_amb
+    J0 = j0 if j0 is not None else max(n_amb / (3600.0 * window_h), 1e-4)
+    theta0 = np.full(W, np.log(J0))
+    if p_mode == 'fit':
+        so2_molec = float(ppbv_to_molec(so2_ppbv, cond['temp'], cond['pres']))
+        P0 = p0 if p0 is not None else k1_oh * so2_molec
+        theta0 = np.concatenate([theta0, np.full(W, np.log(P0))])
+    f = make_cost(run, *state0, y_obs, sel, k1_oh, sigma_j, sigma_p, sigma_smooth,
+                  lnJ_prior=float(np.log(j_prior if j_prior is not None else J0)), rel=rel, y_scale=1.0 / f_amb, valid=valid)
+    t0 = time.time()
+    th, jac, r, aux, hist = lm_fit(f, theta0, maxit=maxit, log=log)
+    post = posterior(jac, W, p_mode)
+    ys, aux = jax.jit(lambda t: run(t, *state0))(jnp.asarray(th))
+    aux = {k: np.asarray(v) for k, v in aux.items()}
+    if not all(np.all(np.isfinite(v)) for v in aux.values()):
+        raise RuntimeError("non-finite diagnostics in the converged solution")
+    J, P = np.exp(th[:W]), (np.exp(th[W:]) if p_mode == 'fit' else None)
+    if P is None:
+        P = (aux['so2_start'] - aux['so2_end']) / (3600.0 * window_h)
+    oh_impl = P / (k1 * np.maximum(0.5 * (aux['so2_start'] + aux['so2_end']), 1e-30))
+    res = dict(theta=th, J=J, P=P, oh_implied=oh_impl,
+               oh_out_of_range=(oh_impl < OH_RANGE[0]) | (oh_impl > OH_RANGE[1]),
+               oh_prior=oh, oh_raqms=obs['oh_raqms'], jno2=obs['jno2'],
+               J_over_ceiling=J / (P / (28.0 * (1.0 - org_frac))), org_frac=org_frac,
+               rho_org=rho_org, nmass_op=obs['nmass_op'], cost_hist=np.array(hist),
+               seconds=time.time() - t0, dt=dt, so2_ppbv=so2_ppbv, f_amb=f_amb,
+               y_model={k: np.asarray(v) / f_amb for k, v in ys.items()},
+               y_obs=y_obs, valid=valid, rel=rel, edges_m=obs['edges_m'],
+               n_samples=obs['n_samples'][:nobs], jac=jac, **post,
+               **{f'aux_{k}': v for k, v in aux.items()})
+    idx = {'nmass': sel[0], 'dndlog': sel[1]}       # only the fitted observations
+    res['misfit_rms_ln'] = {k: float(np.sqrt(np.sum(((np.log(res['y_model'][k][:, idx[k]] + COUNT_FLOOR)
+                            - np.log(y_obs[k][:, idx[k]] + COUNT_FLOOR)) * valid[k][:, idx[k]]) ** 2)
+                            / max(valid[k][:, idx[k]].sum(), 1))) for k in idx if len(idx[k])}
+    return res
+
+
+def run_obs(date, hours=None, name=None, log=print, seg_kw=None, **fit_kw):
+    """Segment + fit + save (OUTDIR/obs_<date>...npz) + one-line summary."""
+    seg = obs_segment(date, hours=hours, **(seg_kw or {}))
+    log(f"{date}: {seg['t_start']:.2f}-{seg['t_end']:.2f} h UTC, {seg['alt_km']:.1f} km, "
+        f"T {seg['cond']['temp']:.0f} K, P {seg['cond']['pres'] / 100:.0f} hPa (sd {100 * seg['p_spread']:.0f}%), "
+        f"N2O {seg['n2o_ppb']:.0f} +- {seg['n2o_sd']:.0f} ppb, SO2 {seg['so2_pptv']:.1f} pptv, jNO2 {seg['jno2']:.1e} s-1, cloud {100 * seg['cloud_frac']:.0f}%, "
+        f"{seg['nobs']} bins, samples/bin {seg['n_samples'].tolist()}")
+    if seg['strat_dropped'] > 0:
+        log(f"  {100 * seg['strat_dropped']:.0f}% of the windows are tropospheric by the paper's screen and were dropped")
+    if seg['p_spread'] > 0.15 or seg['cloud_frac'] > 0.1 or seg['n2o_sd'] > 10.0:
+        log("  WARNING: altitude/N2O change or cloud inside the segment; one box cannot represent it")
+    res = fit_obs(seg, GRIDS[40](), log=log, **fit_kw)
+    res.update(date=date, t_start=seg['t_start'], t_end=seg['t_end'], cond_T=seg['cond']['temp'],
+               cond_P=seg['cond']['pres'])
+    tag = name or f"obs_{date}_{seg['t_start']:.1f}-{seg['t_end']:.1f}h"
+    save(tag, res)
+    sci = {'float_kind': '{:.2e}'.format}
+    log(f"{tag}: J {np.array2string(res['J'], formatter=sci)} cm-3 s-1, "
+        f"P {np.array2string(res['P'], precision=2)} cm-3 s-1, implied OH "
+        f"{np.array2string(res['oh_implied'], precision=1)} (prior {res['oh_prior']:.1e}, RAQMS "
+        f"{res['oh_raqms']:.1e}), J/ceiling {np.array2string(res['J_over_ceiling'], precision=2)}, "
+        f"nucleation clamp in {int((res['aux_frac_clamp'] > 0.01).sum())} windows, "
+        f"rms ln misfit {res['misfit_rms_ln']}, {res['seconds']:.0f} s")
+    return res
 
 
 # ----------------------------------------------------------------------- invert
@@ -473,13 +755,36 @@ def suite_cases():
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--twin', action='store_true', help='one synthetic twin case')
-    ap.add_argument('--obs', help='real SABRE data (not implemented yet)')
+    ap.add_argument('--obs', metavar='YYYYMMDD', help='fit one SABRE flight (obs_SABRE/)')
+    ap.add_argument('--obs-hours', type=float, nargs=2, metavar=('T0', 'T1'),
+                    help='segment, hours UTC (past midnight: > 24); default the whole flight')
+    ap.add_argument('--obs-bin-h', type=float, default=1.0, help='observation spacing [h]')
+    ap.add_argument('--obs-half-min', type=float, default=10.0,
+                    help='windows within +- this many minutes of a bin time are averaged')
+    ap.add_argument('--obs-root', help='observation directory (default obs_SABRE/)')
+    ap.add_argument('--oh-prior', default='default',
+                    help="OH for the P prior: 'default' (1e6), 'raqms', or a number [cm-3]")
+    ap.add_argument('--org-frac', type=float, default=0.5,
+                    help='organic mass fraction of the initial particles and new clusters (--obs)')
+    ap.add_argument('--rho-org', type=float, default=1300.0, help='organic density [kg/m3] (--obs)')
+    ap.add_argument('--nmass-op', choices=['kernel', 'sharp'], default='kernel',
+                    help='NMASS channels: Fig. S19 counting efficiencies or sharp cutoffs (--obs)')
+    ap.add_argument('--obs-all-air', action='store_true',
+                    help='keep tropospheric windows (the paper screens them out)')
     ap.add_argument('--suite', nargs='*', help='twin suite 1-4 (optionally case names)')
     ap.add_argument('--checks', action='store_true', help='verification items 5 and 6')
     ap.add_argument('--smoke', action='store_true', help='2 h, 2 windows')
-    ap.add_argument('--obs-set', choices=['nmass', 'sabre', 'both'], default='both')
+    ap.add_argument('--obs-set', choices=['nmass', 'sabre', 'both'],
+                    help="default 'both'; with --obs the dN/dlogDp bins are restricted to "
+                         "80 nm-1 um unless --sabre-range is given (below that the distribution "
+                         "is set by the five NMASS channels)")
     ap.add_argument('--sabre-range', type=float, nargs=2, metavar=('LO_NM', 'HI_NM'))
-    ap.add_argument('--window-h', type=int, default=1)
+    ap.add_argument('--window-h', type=float, default=1.0,
+                    help='hours per J, P window (--obs: may be fractional)')
+    ap.add_argument('--obs-init-hours', type=float, nargs=2, metavar=('T0', 'T1'),
+                    help='initial size distribution from these hours (default: the segment start)')
+    ap.add_argument('--obs-cond-hours', type=float, nargs=2, metavar=('T0', 'T1'),
+                    help='T, P, RH, SO2, OH from these hours (default: the whole segment)')
     ap.add_argument('--grids', type=int, nargs='+', default=[40])
     ap.add_argument('--so2', type=float, default=100.0, help='ppbv')
     ap.add_argument('--hours', type=int, default=24)
@@ -491,10 +796,24 @@ def main():
     ap.add_argument('--j-mult', type=float, help='truth: constant J = x * mean Dunne J')
     args = ap.parse_args()
     if args.obs:
-        raise NotImplementedError("--obs: reading SABRE files is not implemented; use --twin")
+        root = args.obs_root or sabre_obs.OBS_DIR
+        run_obs(args.obs, hours=tuple(args.obs_hours) if args.obs_hours else None,
+                seg_kw=dict(bin_h=args.obs_bin_h, half_min=args.obs_half_min, root=root,
+                            stratosphere=not args.obs_all_air, nmass_op=args.nmass_op,
+                            init_hours=tuple(args.obs_init_hours) if args.obs_init_hours else None,
+                            cond_hours=tuple(args.obs_cond_hours) if args.obs_cond_hours else None),
+                window_h=args.window_h, obs_set=args.obs_set or 'both',
+                sabre_range_nm=args.sabre_range or (80.0, 1000.0), p_mode=args.p_mode, sigma_j=args.sigma_logj,
+                sigma_p=args.sigma_logp, oh_prior=args.oh_prior, dt=args.dt,
+                org_frac=args.org_frac, rho_org=args.rho_org)
+        return
     if args.grids != [40]:
         raise NotImplementedError("only the 40-bin grid is wired up")
     global OUTDIR
+    if not args.obs:
+        if not float(args.window_h).is_integer():
+            ap.error('--window-h must be a whole number of hours except with --obs')
+        args.window_h = int(args.window_h)
     if args.smoke:
         OUTDIR = os.path.join(RESULTS, 'inverse_j_smoke')
         res = run_case('smoke', 10.0, hours=2, dt=60.0, window_h=1, maxit=4)
@@ -515,7 +834,7 @@ def main():
     if args.twin:
         tkw = dict(oh_mult=args.oh_mult, j_mult=args.j_mult)
         run_case(f'twin_so2_{args.so2:g}', args.so2, hours=args.hours, dt=args.dt,
-                 truth_kw=tkw, obs_set=args.obs_set, sabre_range_nm=args.sabre_range,
+                 truth_kw=tkw, obs_set=args.obs_set or 'both', sabre_range_nm=args.sabre_range,
                  window_h=args.window_h, p_mode=args.p_mode, sigma_j=args.sigma_logj,
                  sigma_p=args.sigma_logp)
         return

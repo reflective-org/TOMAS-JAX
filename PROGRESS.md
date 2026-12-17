@@ -4,6 +4,17 @@ This file tracks all significant changes to the TOMAS-JAX codebase. Entries are 
 
 ---
 
+## 2026-11-30 (Mon) 16:10 PST — `--obs`: fit real SABRE flight segments; observation reader
+
+- **Added:** `sensitivities/dunne_nuc/sabre_obs.py` (reads the ICARTT files in `obs_SABRE/` and merges Aerosol, Cloud, Met, Gas, Radiation, Airmass and the RAQMS forecast per flight; fixes the AMP altitude/lat/lon units, converts STP to ambient, reads each file's missing codes); `tests/test_sabre_obs.py`. In `inverse_j.py`: `obs_segment`, `state_from_obs`, `fit_obs`, `run_obs` and the `--obs`, `--obs-hours`, `--obs-bin-h`, `--obs-half-min`, `--obs-root`, `--oh-prior` flags.
+- **Changed:** `make_inverse_runner(edges=)`, `obs_selection(edges=, tol=)`, `make_cost(rel=dict, y_scale=, valid=)`; defaults reproduce the twin runs (`tests/test_inverse_j.py` unchanged and passing).
+- **From the SABRE paper (Lyu et al. 2026):** `sabre_obs.stratosphere_mask` and `obs_segment(stratosphere=True)` apply its tropopause/H₂O screen; N₂O spread warning; real-data fit uses the NMASS channels plus 80 nm–1 µm bins (the inversion below 80 nm is set by five NMASS channels). Details in `docs/inverse_j.md`.
+- **2026-11-30 later — edges, NMASS kernels, organics:** `SABRE_EDGES_M` now starts at 2.83 nm (first bin centred at 3.0 nm, 63 bins to 4.0 µm, equal to the data grid; was 3.0 nm start, 4.24 µm top; N(3–10.65) channel is now N(2.8–10 nm)). Fig. S19 kernels extracted to `data/nmass_kernel_s19.npz` (`data/extract_nmass_kernel.py`), `sabre_bins.nmass_from_dndlog`, `make_inverse_runner(nmass_kernel=)`. Organic fraction in clusters and initial particles: `make_inverse_runner(org_frac=, rho_org=)`, `state_from_obs`, `--org-frac`, `--rho-org`; `dry_density(rho_org=)`. Defaults of the twin runs are unchanged except the edge shift. Details in `docs/inverse_j.md`.
+- **Known issues:** one box per segment with no transport; H₂SO₄ and OH are not measured; night flights have no photochemical source; NMASS raw channels are not in the files (derived from the inverted distribution).
+- **Next:** pick segments that follow an air mass; calibrate the error model; 80-bin grid.
+
+---
+
 ## 2026-11-17 (Tue) 14:30 PST — Inverse model for J and H₂SO₄ production (`inverse_j.py`)
 
 - **Added:** `sensitivities/dunne_nuc/inverse_j.py` (fits hourly J and P, the SO₂ → H₂SO₄ rate with OH bypassed, to SABRE NMASS + dN/dlogDp; log-space cost, ln P prior from k₁·OH·SO₂, LM on the `jacfwd` Jacobian, posterior covariance, twin experiments; CLI `--smoke/--twin/--suite/--checks`), `tests/test_inverse_j.py`, `docs/inverse_j.md` (method, twin-suite results, limitations). `common.insert_clusters` lifted out of `make_prescribed_j_runner` and shared. CLAUDE.md file layout and `docs/prescribed_j.md` updated. Built on `dlm` (branch reset onto it).
