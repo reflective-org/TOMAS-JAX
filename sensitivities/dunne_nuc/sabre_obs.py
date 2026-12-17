@@ -1,5 +1,7 @@
 """Read the SABRE (WB-57, 2023) observation files and merge them per flight.
 
+Data download: https://csl.noaa.gov/projects/sabre/data.html
+
 Directory layout (``obs_SABRE/<type>/<product>/``, ICARTT .ict, one file per flight):
 
   Aerosol/AerosolSD, AerosolSD_30s  SABRE-AMP size distribution, dN/dlogDp, 59 bins

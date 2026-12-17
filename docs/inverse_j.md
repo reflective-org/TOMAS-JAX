@@ -65,6 +65,8 @@ Results go to `sensitivities/dunne_nuc/results/inverse_j/` (git-ignored). Tests:
 
 ## Real data (`--obs YYYYMMDD`, 2026-11-30)
 
+**Getting the data.** Download the SABRE 2023 WB-57 files from <https://csl.noaa.gov/projects/sabre/data.html> and place them in `obs_SABRE/<type>/<product>/` at the repo root (git-ignored, about 620 MB; layout in the `sabre_obs.py` docstring). Without them `--obs` does not run and the tests that need them are skipped.
+
 Reader: `sabre_obs.py` (merges the products in `obs_SABRE/` onto the AMP 75 s windows; unit fixes and file layout in its docstring). `inverse_j.obs_segment` turns a flight segment into the inversion's observations, `fit_obs` fits them.
 
 - **Time series from an aircraft record.** The box has no transport, so the segment is read as one air mass: the first 5 min (`init_min`) give the initial size distribution (`state_from_obs`: number per model bin = observed dN/dlogDp integrated over the bin's dry-diameter range), and observation k is the mean of the windows within ±10 min of start + k·`--obs-bin-h`. Bins with fewer than 2 windows are masked (residual 0).
